@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import androidx.core.content.FileProvider
+import com.troikoss.continuum_explorer.managers.RustBridge
 import com.troikoss.continuum_explorer.managers.ShizukuManager
 import com.troikoss.continuum_explorer.model.FileMetadata
 import com.troikoss.continuum_explorer.model.ProviderCapabilities
@@ -65,8 +66,11 @@ object LocalProvider : StorageProvider {
             }
         }
 
-        val files = File(id).listFiles()
-        val result = files?.map { it.toUniversalFile() }?.toMutableList() ?: mutableListOf()
+        // Rust engine lists plain local directories (continuum-fs); the
+        // /Android data/obb/media injection below stays Kotlin. Null from
+        // Rust (unavailable/error) keeps the java.io listing path.
+        val result = rustListChildren(id)
+            ?: (File(id).listFiles()?.map { it.toUniversalFile() }?.toMutableList() ?: mutableListOf())
 
         // On Android 11+, the /Android folder itself is accessible, but its subfolders 
         // like 'data' and 'obb' are often hidden from listFiles().
@@ -203,6 +207,31 @@ object LocalProvider : StorageProvider {
             return ShizukuProvider.setLastModified(id, time)
         }
         return File(id).setLastModified(time)
+    }
+
+    private fun rustListChildren(id: String): MutableList<UniversalFile>? {
+        val json = RustBridge.listDirJson(id) ?: return null
+        return try {
+            val arr = org.json.JSONArray(json)
+            val out = mutableListOf<UniversalFile>()
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                out.add(
+                    UniversalFile(
+                        name = o.optString("name"),
+                        isDirectory = o.optBoolean("is_directory"),
+                        lastModified = o.optLong("last_modified"),
+                        length = o.optLong("length"),
+                        provider = LocalProvider,
+                        providerId = o.optString("provider_id"),
+                        parentId = o.optString("parent_id").takeIf { it.isNotEmpty() },
+                    )
+                )
+            }
+            out
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun isRestrictedPath(path: String): Boolean = RestrictedCache.isRestrictedPath(path)

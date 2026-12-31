@@ -3,6 +3,7 @@ package com.troikoss.continuum_explorer.providers
 import android.content.Context
 import android.net.Uri
 import android.os.ParcelFileDescriptor
+import com.troikoss.continuum_explorer.managers.RustBridge
 import com.troikoss.continuum_explorer.model.*
 import com.troikoss.continuum_explorer.utils.NetworkProviderException
 import kotlinx.coroutines.Dispatchers
@@ -170,6 +171,11 @@ class FtpProvider(
     }
 
     override suspend fun listChildren(id: String): List<UniversalFile> = withContext(Dispatchers.IO) {
+        // Rust FTP engine first for plain passive FTP (continuum-network);
+        // FTPS / active mode / any Rust failure keeps the commons-net path.
+        if (!connection.useTls && connection.ftpPassiveMode) {
+            rustListChildren(id)?.let { return@withContext it }
+        }
         mutex.withLock {
             try {
                 val path = pathOf(id)
@@ -230,8 +236,14 @@ class FtpProvider(
     override fun createChild(parentId: String, name: String, isDirectory: Boolean): UniversalFile = runBlocking(Dispatchers.IO) {
         mutex.withLock {
             val path = joinPath(pathOf(parentId), name)
-            withDataConnection { c ->
-                if (isDirectory) c.makeDirectory(path) else c.storeFile(path, "".byteInputStream())
+            // Rust MKD for plain passive FTP directories; anything else
+            // (files, FTPS, active mode, Rust failure) uses commons-net.
+            val rustDone = isDirectory && !connection.useTls && connection.ftpPassiveMode &&
+                RustBridge.ftpMkdir(connection.host, rustPort(), connection.username, connection.password, path)
+            if (!rustDone) {
+                withDataConnection { c ->
+                    if (isDirectory) c.makeDirectory(path) else c.storeFile(path, "".byteInputStream())
+                }
             }
             UniversalFile(
                 name = name, isDirectory = isDirectory,
@@ -305,6 +317,13 @@ class FtpProvider(
     }
 
     override fun delete(id: String): Boolean = runBlocking(Dispatchers.IO) {
+        // Rust DELE for plain passive FTP files; directories and any Rust
+        // failure fall through to the commons-net delete/removeDirectory.
+        if (!connection.useTls && connection.ftpPassiveMode &&
+            RustBridge.ftpDelete(connection.host, rustPort(), connection.username, connection.password, pathOf(id))
+        ) {
+            return@runBlocking true
+        }
         mutex.withLock {
             val c = ensureConnected()
             c.deleteFile(pathOf(id)) || c.removeDirectory(pathOf(id))
@@ -364,6 +383,37 @@ class FtpProvider(
     private fun joinPath(parent: String, name: String): String {
         val p = parent.trimEnd('/')
         return "$p/$name"
+    }
+
+    private fun rustPort(): Int =
+        if (connection.port == 0) connection.protocol.defaultPort else connection.port
+
+    private fun rustListChildren(id: String): List<UniversalFile>? {
+        val json = RustBridge.ftpListJson(
+            connection.host, rustPort(), connection.username, connection.password, pathOf(id)
+        ) ?: return null
+        return try {
+            val arr = org.json.JSONArray(json)
+            val out = mutableListOf<UniversalFile>()
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                val name = o.optString("name")
+                out.add(
+                    UniversalFile(
+                        name = name,
+                        isDirectory = o.optBoolean("is_dir"),
+                        lastModified = o.optLong("mtime_ms"),
+                        length = o.optLong("size"),
+                        provider = this@FtpProvider,
+                        providerId = makeId(joinPath(pathOf(id), name)),
+                        parentId = id,
+                    )
+                )
+            }
+            out
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun FTPFile.toUniversalFile(parentId: String): UniversalFile = UniversalFile(

@@ -1,0 +1,90 @@
+name: Release
+
+# Tag-driven release: push a tag like v10.1-rust1 and this workflow builds
+# the Rust engine + release APK in CI, re-signs the APK with the public
+# AOSP test key, and uploads it to the GitHub Release for the tag.
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-37.0 build-tools;37.0.0 ndk;26.3.11579264'
+      - uses: gradle/actions/setup-gradle@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "rust -> target"
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --version 4.1.2
+      - name: Rust unit tests
+        run: cargo test --manifest-path rust/Cargo.toml --workspace
+      - name: Build Rust engine into jniLibs (CI only)
+        env:
+          CARGO_NDK_PLATFORM: "28"
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/26.3.11579264"
+          (cd rust && cargo ndk -t arm64-v8a -o "$GITHUB_WORKSPACE/app/src/main/jniLibs" build --release -p continuum-android)
+          ls -lh app/src/main/jniLibs/arm64-v8a/
+      - name: Assemble release APK
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:assembleRelease --stacktrace
+          unzip -l app/build/outputs/apk/release/app-release.apk | grep 'lib/arm64-v8a/libcontinuum_explorer.so'
+      # The AOSP test key is Android's public platform test key
+      # (platform/build/target/product/security/testkey.*). It is fetched
+      # fresh from AOSP googlesource at release time, never committed here.
+      - name: Fetch AOSP test key and sign release APK
+        run: |
+          set -euo pipefail
+          KEY_DIR="$RUNNER_TEMP/aosp-testkey"
+          mkdir -p "$KEY_DIR"
+          fetch_b64() { curl -fsSL "$1" | base64 -d > "$2"; }
+          ok=0
+          for branch in main master; do
+            base="https://android.googlesource.com/platform/build/+/refs/heads/$branch/target/product/security"
+            if fetch_b64 "$base/testkey.pk8?format=TEXT" "$KEY_DIR/testkey.pk8" && fetch_b64 "$base/testkey.x509.pem?format=TEXT" "$KEY_DIR/testkey.x509.pem"; then
+              ok=1; break
+            fi
+          done
+          if [ "$ok" != "1" ]; then
+            curl -fsSL https://raw.githubusercontent.com/android/platform_build/main/target/product/security/testkey.pk8 -o "$KEY_DIR/testkey.pk8"
+            curl -fsSL https://raw.githubusercontent.com/android/platform_build/main/target/product/security/testkey.x509.pem -o "$KEY_DIR/testkey.x509.pem"
+          fi
+          test -s "$KEY_DIR/testkey.pk8" && test -s "$KEY_DIR/testkey.x509.pem"
+          APKSIGNER="$(ls -d "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -n 1)"
+          VERSION_NAME="$(grep -o 'versionName = "[^"]*"' app/build.gradle.kts | head -n1 | cut -d'"' -f2)"
+          OUT="$RUNNER_TEMP/continuum-explorer-${VERSION_NAME}-arm64-v8a-aosp-testkey-signed.apk"
+          "$APKSIGNER" sign --key "$KEY_DIR/testkey.pk8" --cert "$KEY_DIR/testkey.x509.pem" \
+            --out "$OUT" app/build/outputs/apk/release/app-release.apk
+          "$APKSIGNER" verify --verbose --print-certs "$OUT"
+          echo "SIGNED_APK=$OUT" >> "$GITHUB_ENV"
+          ls -lh "$OUT"
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "$SIGNED_APK" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "$SIGNED_APK" --verify-tag --generate-notes --title "Continuum Explorer $GITHUB_REF_NAME"
+          fi
+          gh release view "$GITHUB_REF_NAME" --json url,tagName,assets --jq '{url, tagName, assets: [.assets[].name]}'

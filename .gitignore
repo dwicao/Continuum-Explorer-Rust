@@ -13,3 +13,8 @@
 .externalNativeBuild
 .cxx
 local.properties
+
+# Rust engine (built in CI into jniLibs; never commit artifacts)
+/rust/target/
+app/src/main/jniLibs/**/*.so
+*.apk

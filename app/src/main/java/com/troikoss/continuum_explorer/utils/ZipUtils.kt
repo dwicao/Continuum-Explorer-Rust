@@ -11,6 +11,7 @@ import com.troikoss.continuum_explorer.managers.ArchiveSettings
 import com.troikoss.continuum_explorer.managers.CollisionResult
 import com.troikoss.continuum_explorer.managers.FileOperationsManager
 import com.troikoss.continuum_explorer.managers.OperationType
+import com.troikoss.continuum_explorer.managers.RustBridge
 import com.troikoss.continuum_explorer.providers.ArchiveProvider
 import com.troikoss.continuum_explorer.providers.StorageProviders
 import com.troikoss.continuum_explorer.ui.activities.PopUpActivity
@@ -144,6 +145,29 @@ object ZipUtils {
     }
 
     private fun getZipEntriesFile(file: File): List<RawEntry> {
+        // Rust engine lists plain-file ZIPs first (continuum-archive);
+        // null keeps the java.util.zip / zip4j paths below (zip4j remains
+        // the fallback for headers the other two cannot read).
+        RustBridge.zipListJson(file.absolutePath)?.let { json ->
+            try {
+                val arr = org.json.JSONArray(json)
+                val rustList = ArrayList<RawEntry>(arr.length())
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    rustList.add(
+                        RawEntry(
+                            o.optString("name"),
+                            o.optBoolean("is_dir"),
+                            o.optLong("mtime_ms"),
+                            o.optLong("size").coerceAtLeast(0),
+                        )
+                    )
+                }
+                return rustList
+            } catch (_: Exception) {
+                // fall through to the Kotlin readers
+            }
+        }
         val list = ArrayList<RawEntry>(1000)
         try {
             // java.util.zip.ZipFile is heavily optimized and native-backed on Android

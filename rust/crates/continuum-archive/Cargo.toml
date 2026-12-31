@@ -1,0 +1,15 @@
+[package]
+name = "continuum-archive"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "ZIP engine ported from ZipUtils for plain-file archives: entry listing (name/is_dir/size/mtime/compressed size), single-entry extraction and ZIP creation. 7z/RAR listing stays on the Kotlin commons-compress path (see PORTING-MAP.md)."
+
+[lib]
+name = "continuum_archive"
+path = "src/lib.rs"
+
+[dependencies]
+continuum-core = { path = "../continuum-core" }
+serde = { version = "1", features = ["derive"] }
+zip = "2"

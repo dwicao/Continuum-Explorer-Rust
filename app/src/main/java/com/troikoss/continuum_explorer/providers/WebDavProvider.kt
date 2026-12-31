@@ -40,6 +40,7 @@ import javax.net.ssl.SSLException
 import javax.net.ssl.X509TrustManager
 import okio.BufferedSink
 import com.troikoss.continuum_explorer.managers.FileOperationsManager
+import com.troikoss.continuum_explorer.managers.RustBridge
 import com.troikoss.continuum_explorer.managers.WaitResult
 import okhttp3.Call
 import java.net.URLDecoder
@@ -182,6 +183,12 @@ class WebDavProvider(
     }
 
     override suspend fun listChildren(id: String): List<UniversalFile> = withContext(Dispatchers.IO) {
+        // Rust WebDAV engine first for plain-HTTP endpoints
+        // (continuum-network PROPFIND); HTTPS / trust-all / any Rust
+        // failure keeps the dav4jvm path below.
+        if (baseUrl.scheme == "http" && !connection.acceptUntrustedCerts) {
+            rustListChildren(id)?.let { return@withContext it }
+        }
         val out = mutableListOf<UniversalFile>()
         try {
             // DavCollection doesn't expose the Call, so we might need a different approach or wrap the whole thing
@@ -328,6 +335,12 @@ class WebDavProvider(
     }
 
     override fun delete(id: String): Boolean = runBlocking(Dispatchers.IO) {
+        // Rust DELETE for plain-HTTP endpoints; failure keeps dav4jvm below.
+        if (baseUrl.scheme == "http" && !connection.acceptUntrustedCerts &&
+            RustBridge.webDavDelete(baseUrl.toString(), pathOf(id), connection.username, connection.password)
+        ) {
+            return@runBlocking true
+        }
         try {
             while (true) {
                 try {
@@ -414,6 +427,37 @@ class WebDavProvider(
             decodedPath.split("/").filter { it.isNotEmpty() }.forEach { addPathSegment(it) }
             if (decodedPath.endsWith("/")) addPathSegment("")
         }.build()
+    }
+
+    private fun rustListChildren(id: String): List<UniversalFile>? {
+        val json = RustBridge.webDavListJson(
+            baseUrl.toString(), pathOf(id), connection.username, connection.password
+        ) ?: return null
+        return try {
+            val arr = org.json.JSONArray(json)
+            val out = mutableListOf<UniversalFile>()
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                val name = o.optString("name")
+                val isDir = o.optBoolean("is_dir")
+                val myPath = pathOf(id).trimEnd('/') + "/$name" + if (isDir) "/" else ""
+                out.add(
+                    UniversalFile(
+                        name = name,
+                        isDirectory = isDir,
+                        lastModified = o.optLong("mtime_ms"),
+                        length = o.optLong("size"),
+                        provider = this@WebDavProvider,
+                        providerId = makeId(myPath),
+                        parentId = id,
+                        mimeType = o.optString("mime_type").takeIf { it.isNotEmpty() },
+                    )
+                )
+            }
+            out
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun Response.toUniversalFile(parentId: String): UniversalFile {

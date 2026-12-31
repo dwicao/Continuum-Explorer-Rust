@@ -1,0 +1,35 @@
+# Continuum Explorer Rust workspace.
+# The Rust crates are the app's non-UI engine. They are built only by
+# GitHub Actions (cargo-ndk) into app/src/main/jniLibs/<abi>/libcontinuum_explorer.so.
+# Layout:
+#   crates/continuum-core    errors, cancellation, mounts/fs-type, sort/format helpers
+#   crates/continuum-domain  file-entry model, search query engine, extension kinds, settings backup codec
+#   crates/continuum-fs      plain-path local filesystem engine (list/copy/move/delete/tree size)
+#   crates/continuum-archive ZIP list/extract/create (zip crate)
+#   crates/continuum-media   library grouping/sorting + playlist parsing
+#   crates/continuum-network FTP (own std client) + WebDAV (own HTTP client) engines
+#   crates/continuum-android JNI entry points (the .so)
+[workspace]
+resolver = "2"
+members = [
+    "crates/continuum-core",
+    "crates/continuum-domain",
+    "crates/continuum-fs",
+    "crates/continuum-archive",
+    "crates/continuum-media",
+    "crates/continuum-network",
+    "crates/continuum-android",
+]
+
+[workspace.package]
+version = "10.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+
+# Unwind semantics stay active (no panic = "abort") so the JNI layer can
+# catch_unwind every entry point instead of aborting the host JVM.
+[profile.release]
+opt-level = 3
+codegen-units = 1
+lto = "thin"
+strip = true

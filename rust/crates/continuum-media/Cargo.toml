@@ -1,0 +1,16 @@
+[package]
+name = "continuum-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Media library logic ported from the Kotlin managers: music metadata grouping/sorting (retrieval itself stays on Android MediaMetadataRetriever), gallery/video folder grouping, and .m3u/.m3u8/.wpl playlist parsing."
+
+[lib]
+name = "continuum_media"
+path = "src/lib.rs"
+
+[dependencies]
+continuum-core = { path = "../continuum-core" }
+continuum-domain = { path = "../continuum-domain" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

@@ -8,6 +8,7 @@ import android.webkit.MimeTypeMap
 import androidx.documentfile.provider.DocumentFile
 import com.troikoss.continuum_explorer.managers.CollisionResult
 import com.troikoss.continuum_explorer.managers.FileOperationsManager
+import com.troikoss.continuum_explorer.managers.RustBridge
 import com.troikoss.continuum_explorer.managers.UndoAction
 import com.troikoss.continuum_explorer.managers.UndoManager
 import com.troikoss.continuum_explorer.model.StorageProvider
@@ -24,6 +25,13 @@ import java.io.OutputStream
  */
 suspend fun calculateSizeRecursively(context: Context, file: UniversalFile): Long {
     if (FileOperationsManager.isCancelled.value) return 0L
+
+    // Rust tree-size for plain local paths (continuum-fs); -1 keeps the
+    // provider-recursing Kotlin implementation below for every other kind.
+    if (file.provider is LocalProvider) {
+        val rustSize = RustBridge.treeSize(file.providerId)
+        if (rustSize >= 0) return rustSize
+    }
 
     if (file.isDirectory) {
         var size = 0L

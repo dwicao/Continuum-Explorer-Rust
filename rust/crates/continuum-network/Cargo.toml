@@ -1,0 +1,15 @@
+[package]
+name = "continuum-network"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Network storage engines ported from the Kotlin providers: a blocking std-only FTP client (passive mode, plain FTP; FTPS falls back to Kotlin commons-net) and a minimal HTTP WebDAV client (PROPFIND/GET/PUT/DELETE/MKCOL/MOVE; HTTPS falls back to Kotlin dav4jvm). SFTP and SMB stay on their Kotlin libraries (see PORTING-MAP.md)."
+
+[lib]
+name = "continuum_network"
+path = "src/lib.rs"
+
+[dependencies]
+continuum-core = { path = "../continuum-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

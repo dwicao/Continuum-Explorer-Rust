@@ -164,6 +164,12 @@ object SearchManager {
     }
 
     private fun matches(file: UniversalFile, query: ParsedQuery): Boolean {
+        // Rust engine first (port of this evaluate/matchTerm logic), except
+        // for kind: terms where Kotlin's MimeTypeMap fallback can differ
+        // from the Rust extension-only classification.
+        if (!query.source.contains("kind:", ignoreCase = true)) {
+            RustBridge.searchMatches(file.name, file.isDirectory, file.mimeType, query.source)?.let { return it }
+        }
         // Evaluate the boolean expression
         return evaluateExpression(file, query.expression)
     }
@@ -241,13 +247,13 @@ object SearchManager {
         data class Not(val left: SearchExpression, val right: SearchExpression) : SearchExpression()
     }
 
-    data class ParsedQuery(val expression: SearchExpression)
+    data class ParsedQuery(val expression: SearchExpression, val source: String = "")
 
     private fun parseQuery(queryString: String): ParsedQuery {
         val tokens = tokenize(queryString)
-        if (tokens.isEmpty()) return ParsedQuery(SearchExpression.Term(""))
+        if (tokens.isEmpty()) return ParsedQuery(SearchExpression.Term(""), queryString)
         val expr = parseExpression(tokens)
-        return ParsedQuery(expr)
+        return ParsedQuery(expr, queryString)
     }
 
     private fun tokenize(query: String): List<String> {

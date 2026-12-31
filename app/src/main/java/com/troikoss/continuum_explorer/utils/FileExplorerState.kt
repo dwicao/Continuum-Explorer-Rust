@@ -967,6 +967,30 @@ class FileExplorerState(
             }
         } else null
 
+        // Rust batch sort for the NAME/DATE/SIZE columns (port of the
+        // comparator below). TYPE and MUSIC_* columns need provider
+        // metadata and playlist DATE needs identity order, so those stay
+        // on the Kotlin comparator. Null from Rust = sort here.
+        val rustColumn = when (params.columnType) {
+            FileColumnType.NAME -> 0
+            FileColumnType.DATE -> if (isPlaylist) null else 1
+            FileColumnType.SIZE -> 2
+            else -> null
+        }
+        if (rustColumn != null) {
+            val indices = com.troikoss.continuum_explorer.managers.RustBridge.sortIndices(
+                rawList.map { it.name }.toTypedArray(),
+                rawList.map { it.isDirectory }.toBooleanArray(),
+                rawList.map { it.length }.toLongArray(),
+                rawList.map { it.lastModified }.toLongArray(),
+                rustColumn,
+                params.order == SortOrder.Ascending,
+            )
+            if (indices != null) {
+                return indices.map { rawList[it] }
+            }
+        }
+
         return rawList.sortedWith { f1, f2 ->
             if (f1.isDirectory && !f2.isDirectory) return@sortedWith -1
             if (!f1.isDirectory && f2.isDirectory) return@sortedWith 1

@@ -7,6 +7,8 @@ Works with tablets, desktops and phones. UI Adapts to your device screen for eas
 
 _Note: This project was originally forked from [troikoss / Continuum Explorer](https://github.com/troikoss/Continuum-Explorer), but now it works as standalone. Old name for this app was Continuum Explorer Memories and new name is Memories Explorer_
 
+**Rust engine:** the non-UI engine (file operations, archives, search, sorting, FTP/WebDAV, library logic) is ported to Rust in [`rust/`](rust/) and built by GitHub Actions into `libcontinuum_explorer.so` — never build it locally. Android-bound parts (Compose UI, SAF, Shizuku, Media3, PDF) stay in Kotlin. See [`docs/rust-architecture.md`](docs/rust-architecture.md) and [`PORTING-MAP.md`](PORTING-MAP.md). Tagged releases (`v*`) are built by CI, signed with the AOSP test key, and published as GitHub Releases.
+
 
 
 [<img width="200" alt="badge_github" src="https://github.com/user-attachments/assets/787645c4-7de6-40f7-b76a-0c2a751811b6" />](https://github.com/johakovi/Continuum-Explorer-Memories/releases) 

@@ -38,6 +38,12 @@ android {
         viewBinding = true
     }
     packaging {
+        // Rust engine .so files are built by GitHub Actions (cargo-ndk)
+        // into src/main/jniLibs/<abi>/ before Gradle runs; legacy packaging
+        // keeps them extractable on every supported API level.
+        jniLibs {
+            useLegacyPackaging = true
+        }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
             excludes += "/META-INF/LICENSE"

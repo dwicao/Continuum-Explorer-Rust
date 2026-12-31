@@ -1,0 +1,10 @@
+[package]
+name = "continuum-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared core for Continuum Explorer Rust: typed errors, cancellation, /proc/mounts parsing and filesystem-type naming (port of FileSystemUtils pure logic), sorting and size formatting helpers."
+
+[lib]
+name = "continuum_core"
+path = "src/lib.rs"

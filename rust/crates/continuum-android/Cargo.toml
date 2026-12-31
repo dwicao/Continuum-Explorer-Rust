@@ -1,0 +1,20 @@
+[package]
+name = "continuum-android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "JNI bridge (libcontinuum_explorer.so) between the Kotlin shell and the Rust engine crates. All entry points are coarse-grained (paths/IDs in, compact JSON/primitive results out) and wrapped in catch_unwind; empty string / -1 / false results mean 'fall back to Kotlin'."
+
+[lib]
+name = "continuum_explorer"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+continuum-core = { path = "../continuum-core" }
+continuum-domain = { path = "../continuum-domain" }
+continuum-fs = { path = "../continuum-fs" }
+continuum-archive = { path = "../continuum-archive" }
+continuum-media = { path = "../continuum-media" }
+continuum-network = { path = "../continuum-network" }
+jni = "0.21"
+serde_json = "1"

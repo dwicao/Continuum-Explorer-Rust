@@ -5,6 +5,7 @@ import android.content.Intent
 import android.os.Build
 import android.os.storage.StorageManager
 import android.provider.Settings
+import com.troikoss.continuum_explorer.managers.RustBridge
 import com.troikoss.continuum_explorer.managers.ShizukuManager
 import com.troikoss.continuum_explorer.model.ProviderKind
 import com.troikoss.continuum_explorer.model.UniversalFile
@@ -64,6 +65,10 @@ object FileSystemUtils {
         } catch (_: Exception) {
             path
         }
+
+        // Rust port of the same /proc/mounts matching (continuum-core);
+        // "Unknown"/null keeps the Kotlin computation below.
+        RustBridge.fsTypeForPath(normalizedPath)?.let { return it }
 
         val mounts = parseProcMounts()
         if (mounts.isEmpty()) return "Unknown"
@@ -134,6 +139,9 @@ object FileSystemUtils {
         if (path.contains("com.android.externalstorage.documents") && !path.contains("primary%3A") && !path.contains("primary:")) {
             return true
         }
+        // Rust port of the path-only rules (/storage/<volume>, /mnt/media_rw);
+        // the StorageManager volume check below stays Kotlin-only.
+        if (RustBridge.isExternalStoragePath(path)) return true
         val storageManager = context.getSystemService(Context.STORAGE_SERVICE) as StorageManager
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {

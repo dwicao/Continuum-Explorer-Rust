@@ -53,3 +53,9 @@
 -dontwarn javax.el.FunctionMapper
 -dontwarn javax.el.ValueExpression
 -dontwarn javax.el.VariableMapper
+# Rust JNI bridge — native method names are resolved by the JVM from the
+# class/method names in libcontinuum_explorer.so; never obfuscate/strip them.
+-keepclassmembers class com.troikoss.continuum_explorer.managers.RustBridge {
+    <methods>;
+}
+-keep class com.troikoss.continuum_explorer.managers.RustBridge { *; }
