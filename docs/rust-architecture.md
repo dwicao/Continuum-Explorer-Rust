@@ -14,7 +14,7 @@ toolchain requirement for contributors. Gradle packages the prebuilt
 
 | Crate | Responsibility |
 | --- | --- |
-| `continuum-core` | Typed errors, `CancellationToken`, `/proc/mounts` parsing + filesystem-type naming (port of `FileSystemUtils`), external-storage path rules, restricted-path rules (port of `RestrictedCache`), NAME/DATE/SIZE sort primitives (port of `FileExplorerState.sortFiles` columns 0–2), IEC size formatting. |
+| `continuum-core` | Typed errors, `CancellationToken`, `/proc/mounts` parsing + filesystem-type naming (port of `FileSystemUtils`), external-storage path rules, restricted-path rules (port of `RestrictedCache`), NAME/DATE/SIZE sort primitives (port of `FileExplorerState.sortFiles` columns 0–2), IEC size formatting, and the in-app updater rules (version.json parse/validation, repo-scoped HTTPS allowlist, versionCode/semver decision). |
 | `continuum-domain` | `FileEntry`/`ProviderKind`/`LibraryItem`/`NetworkProtocol` data shapes, the full `SearchManager` query engine (tokenize → left-associative AND/OR/NOT parse → evaluate; `kind:` terms; `*`/`?` globs), extension classification (port of `getFileKind`/`getFileType` lists), and the settings-backup JSON codec (port of `SettingsBackupManager`'s document shape). |
 | `continuum-fs` | Plain-path filesystem engine: directory listing, metadata, recursive copy/move/delete (overwrite semantics mirroring `LocalProvider`), tree-size accounting with symlink-loop guards, unique-name allocation. SAF/Shizuku `content://`/restricted paths never enter this crate — Kotlin adapters resolve them first. |
 | `continuum-archive` | ZIP entry listing (name/is_dir/size/compressed/mtime), single-entry extraction, ZIP creation via the `zip` crate; 7z listing/extraction via `sevenz-rust`. Plain files only; Kotlin copies URI archives to cache files first. RAR stays on Kotlin (unrar is C + licensed). |
@@ -41,6 +41,7 @@ bytes never cross JNI — downloads/uploads stream to local files in Rust.
 | `nativeFsCopy/Move/Delete/CreateDir/CreateFile/Rename/SetLastModified` | `LocalProvider` mutations (recursive ops in Rust) |
 | `nativeFormatDurationMs` | `PopUpActivity.formatDurationMs`, `VideoPlayerActivity.formatTime` |
 | `nativeScanAudioTags` | `MusicMetadataManager.scanLocalFolder` (batch lofty scan) |
+| `nativeUpdateDecision` | `UpdateManager` manifest validation + update decision (Kotlin fallback parser mirrors it) |
 | `nativeFtpList/Download/Upload/Delete/Mkdir/Rename` (+TLS flags) | `FtpProvider` list/delete/mkdir/move/rename/copyFrom (passive; FTPS included) |
 | `nativeWebDavList/Download/Upload/Delete/Mkdir/Move` (+accept-untrusted) | `WebDavProvider` list/delete/mkdir/move/rename |
 | `nativeSftpProbe/List/Download/Upload/Remove/Mkdir/Rename` | `SftpProvider` (password auth; header JSON carries the observed host-key pin/fingerprint for the shared SecurePrefs TOFU store) |
@@ -103,3 +104,7 @@ Checklist:
 9. Music/gallery/videos libraries populate; playback + media controls.
 10. PDF opens; text editor opens/saves; FTP server toggles from settings.
 11. Settings backup export → wipe → import round-trip.
+12. Self-update: with a newer `version.json` published, the startup
+    prompt (or Settings → Check for updates) offers the update; download
+    verifies SHA-256, the system installer opens, and a 403/offline
+    check fails silently with no dialog.

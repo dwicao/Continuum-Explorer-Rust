@@ -11,7 +11,7 @@ android {
         applicationId = "com.troikoss.continuum_explorer_memories"
         minSdk = 28
         targetSdk = 37
-        versionCode = 54
+        versionCode = 55
         versionName = "10.1" //Remember to change versionCode number in every update!
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -101,6 +101,7 @@ dependencies {
     implementation(libs.wavy.slider)
     implementation(libs.haze)
 testImplementation(libs.junit)
+    testImplementation(libs.org.json)
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)
     androidTestImplementation(platform(libs.androidx.compose.bom))

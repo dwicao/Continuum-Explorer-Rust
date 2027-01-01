@@ -17,6 +17,7 @@ import com.troikoss.continuum_explorer.providers.UniversalFileFetcher
 import com.troikoss.continuum_explorer.model.LibraryItem
 import com.troikoss.continuum_explorer.ui.FileExplorer
 import com.troikoss.continuum_explorer.ui.theme.FileExplorerTheme
+import com.troikoss.continuum_explorer.ui.components.AppUpdateHost
 import com.troikoss.continuum_explorer.ui.components.CrashDialog
 import com.troikoss.continuum_explorer.ui.components.CrashLogger
 import com.troikoss.continuum_explorer.managers.SettingsManager
@@ -224,6 +225,7 @@ open class MainActivity : AppCompatActivity() {
                     initialNetworkConnectionId = initialNetworkConnectionId
                 )
                 CrashDialog()
+                AppUpdateHost()
 
             }
         }

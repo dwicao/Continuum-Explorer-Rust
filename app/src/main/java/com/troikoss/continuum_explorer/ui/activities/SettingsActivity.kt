@@ -1,6 +1,8 @@
 package com.troikoss.continuum_explorer.ui.activities
 
 import android.content.Intent
+import com.troikoss.continuum_explorer.managers.UpdateManager
+import com.troikoss.continuum_explorer.ui.components.UpdateAvailableDialog
 import com.troikoss.continuum_explorer.managers.CleanupManager
 import kotlinx.coroutines.launch
 import android.net.Uri
@@ -30,6 +32,7 @@ import androidx.compose.material.icons.filled.SportsEsports
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Done
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.HourglassEmpty
 import androidx.compose.material.icons.filled.Info
@@ -218,6 +221,8 @@ fun SettingsScreen(onBack: () -> Unit) {
     var showFtpTimeoutDialog by remember { mutableStateOf(false) }
     var showAppTimeoutDialog by remember { mutableStateOf(false) }
     var showAboutDialog by remember { mutableStateOf(false) }
+    var updateCheckState by remember { mutableIntStateOf(0) } // 0 idle, 1 checking, 2 up-to-date, 3 failed
+    var foundUpdate by remember { mutableStateOf<UpdateManager.RemoteVersion?>(null) }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.surface,
@@ -834,6 +839,35 @@ fun SettingsScreen(onBack: () -> Unit) {
                 leadingContent = { Icon(Icons.Default.Favorite, contentDescription = null) },
                 modifier = Modifier.clickable {
                     uriHandler.openUri("https://ko-fi.com/johakovi/tip")
+                }
+            )
+
+            ListItem(
+                headlineContent = { Text(stringResource(R.string.settings_check_updates)) },
+                supportingContent = {
+                    val statusText = when (updateCheckState) {
+                        1 -> stringResource(R.string.settings_update_checking)
+                        2 -> stringResource(R.string.settings_update_up_to_date)
+                        3 -> stringResource(R.string.settings_update_failed)
+                        else -> null
+                    }
+                    if (statusText != null) Text(statusText)
+                },
+                leadingContent = { Icon(Icons.Default.Download, contentDescription = null) },
+                modifier = Modifier.clickable {
+                    if (updateCheckState != 1) {
+                        updateCheckState = 1
+                        coroutineScope.launch {
+                            when (val outcome = UpdateManager.checkDetailed(context, manual = true)) {
+                                is UpdateManager.CheckOutcome.Available -> {
+                                    foundUpdate = outcome.remote
+                                    updateCheckState = 0
+                                }
+                                UpdateManager.CheckOutcome.UpToDate -> updateCheckState = 2
+                                else -> updateCheckState = 3
+                            }
+                        }
+                    }
                 }
             )
 
@@ -1708,6 +1742,17 @@ fun SettingsScreen(onBack: () -> Unit) {
                         SettingsManager.setAppInactivityTimeout(context, it)
                         showAppTimeoutDialog = false
                     }
+                )
+            }
+
+            foundUpdate?.let { remote ->
+                UpdateAvailableDialog(
+                    remote = remote,
+                    onDismiss = { foundUpdate = null },
+                    onSkip = {
+                        UpdateManager.setSkippedVersion(context, remote.versionCode)
+                        foundUpdate = null
+                    },
                 )
             }
 

@@ -9,6 +9,10 @@ description = "Shared core for Continuum Explorer Rust: typed errors, cancellati
 name = "continuum_core"
 path = "src/lib.rs"
 
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
 [dev-dependencies]
 criterion = "0.5"
 

@@ -27,7 +27,14 @@ upgrade in the own FTP client), HTTPS WebDAV (reqwest blocking), SFTP
 audio-tag scans, and duration formatting. Sort keys are cached once per
 sort (no per-compare allocations). The engine is built with NDK r28 and
 the release `.so` is verified 16 KB-aligned in CI (Play requirement
-from Feb 2027). Still Kotlin by design: SMB (smbj — no maintained pure
+from Feb 2027). Wave 3 added the in-app updater: `version.json` decision logic (parse,
+URL allowlist, version comparison) in `continuum-core::updater` with a
+Kotlin fallback parser; fetch/download/verify/install and all UI stay
+Kotlin (`UpdateManager`, `AppUpdateHost`). The manifest is served from
+the GitHub release asset + raw branch file — never the rate-limited
+REST API on the hot path (60 req/hr/IP unauthenticated → 403 on shared
+NAT IPs, the failure mode of earlier apps); `release.yml` generates
+`version.json` + `.sha256` assets per tag. Still Kotlin by design: SMB (smbj — no maintained pure
 Rust SMB client; libsmbclient is C), RAR (unrar is C + licensed),
 private-key SFTP auth and FTP-server shell (Apache FTP Server), trust-all
 FTPS (commons-net), WebDAV watchdog/streaming paths (dav4jvm), Media3,
@@ -59,6 +66,7 @@ crates; Kotlin totals ~43,500 lines across 104 files (the shell).
 | `managers/ShizukuManager.kt` | MUST-KOTLIN | Shizuku API (JVM) - MUST-KOTLIN |
 | `managers/ThemePackManager.kt` | RUST-CORE | theme-pack zip install uses continuum-archive primitives; Compose theme application stays Kotlin |
 | `managers/UndoManager.kt` | RUST-CORE | operation journal ported in spirit by continuum-fs copy/move semantics; UI undo stack stays Kotlin |
+| `managers/UpdateManager.kt` | RUST-WIRED (decision) | continuum-core updater validates version.json (repo-scoped HTTPS allowlist, mandatory SHA-256) and decides availability; HTTP fetch/download/verify/install + 12h throttle stay Kotlin with a mirrored fallback parser |
 | `managers/VideoManager.kt` | RUST-CORE | folder grouping ported; MediaStore queries stay Kotlin |
 | `managers/WindowManager.kt` | RUST-CORE | enumeration/grouping/sorting logic has a Rust counterpart in continuum-fs/continuum-media/continuum-domain (host-tested); Android-facing enumeration (MediaStore/files) stays Kotlin |
 | `model/FileModels.kt` | RUST-CORE (data) | data shapes mirrored in continuum-domain (FileEntry/ProviderKind/LibraryItem/NetworkProtocol); Android-typed fields (Uri/DocumentFile/Dp) keep the Kotlin model |
@@ -90,14 +98,15 @@ crates; Kotlin totals ~43,500 lines across 104 files (the shell).
 | `ui/activities/ArchiveViewerActivity.kt` | MUST-KOTLIN | Jetpack Compose UI / Activity / AndroidX PDF / Media3 UI surface |
 | `ui/activities/FullscreenActivity.kt` | MUST-KOTLIN | Jetpack Compose UI / Activity / AndroidX PDF / Media3 UI surface |
 | `ui/activities/ImageViewerActivity.kt` | MUST-KOTLIN | Jetpack Compose UI / Activity / AndroidX PDF / Media3 UI surface |
-| `ui/activities/MainActivity.kt` | MUST-KOTLIN | Jetpack Compose UI / Activity / AndroidX PDF / Media3 UI surface |
+| `ui/activities/MainActivity.kt` | MUST-KOTLIN (update host) | Compose UI surface stays Kotlin; hosts AppUpdateHost (throttled startup update check) next to CrashDialog |
 | `ui/activities/NewWindowActivity.kt` | MUST-KOTLIN | Jetpack Compose UI / Activity / AndroidX PDF / Media3 UI surface |
 | `ui/activities/PdfViewerActivity.kt` | MUST-KOTLIN | Jetpack Compose UI / Activity / AndroidX PDF / Media3 UI surface |
 | `ui/activities/PopUpActivity.kt` | MUST-KOTLIN (duration delegated) | Compose UI surface stays Kotlin; formatDurationMs delegates to continuum-core when Rust is present |
-| `ui/activities/SettingsActivity.kt` | MUST-KOTLIN | Jetpack Compose UI / Activity / AndroidX PDF / Media3 UI surface |
+| `ui/activities/SettingsActivity.kt` | MUST-KOTLIN (update row) | Compose UI surface stays Kotlin; 'Check for updates' row (manual UpdateManager check) sits above About |
 | `ui/activities/TextEditorActivity.kt` | MUST-KOTLIN | Jetpack Compose UI / Activity / AndroidX PDF / Media3 UI surface |
 | `ui/activities/VideoPlayerActivity.kt` | MUST-KOTLIN (duration delegated) | Compose/Media3 UI surface stays Kotlin; formatTime delegates to continuum-core when Rust is present |
 | `ui/components/AnimatedFileContent.kt` | MUST-KOTLIN | Jetpack Compose UI / Activity / AndroidX PDF / Media3 UI surface |
+| `ui/components/AppUpdateHost.kt` | MUST-KOTLIN (shell) | Compose host + shared update dialog (download progress, install-permission hint); engine calls delegate to UpdateManager/RustBridge |
 | `ui/components/AudioPlayerBar.kt` | MUST-KOTLIN | Jetpack Compose UI / Activity / AndroidX PDF / Media3 UI surface |
 | `ui/components/BlurUtils.kt` | MUST-KOTLIN | Jetpack Compose UI / Activity / AndroidX PDF / Media3 UI surface |
 | `ui/components/ClipboardIndicator.kt` | MUST-KOTLIN | Jetpack Compose UI / Activity / AndroidX PDF / Media3 UI surface |

@@ -101,6 +101,8 @@ object RustBridge {
     private external fun nativeFormatDurationMs(ms: Long): String
     private external fun nativeScanAudioTags(paths: Array<String>): String
 
+    private external fun nativeUpdateDecision(manifestJson: String, currentCode: Long, currentName: String): String
+
     private external fun nativeSftpProbe(host: String, port: Int, user: String, pass: String): String
     private external fun nativeSftpList(host: String, port: Int, user: String, pass: String, path: String, expectedPin: String): String
     private external fun nativeSftpDownload(host: String, port: Int, user: String, pass: String, remote: String, dest: String, expectedPin: String): String
@@ -529,6 +531,19 @@ object RustBridge {
         return try {
             hit()
             nativeSftpRename(host, port, user, pass, from, to, expectedPin).takeIf { it.isNotEmpty() }
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
+    // --- wave 3: in-app updater decision (manifest parse/validate in Rust;
+    // "" = invalid/untrusted or no Rust, Kotlin fallback parser applies) ---
+
+    fun updateDecisionJson(manifestJson: String, currentCode: Long, currentName: String): String? {
+        if (!available) return null
+        return try {
+            hit()
+            nativeUpdateDecision(manifestJson, currentCode, currentName).takeIf { it.isNotEmpty() }
         } catch (t: Throwable) {
             null
         }

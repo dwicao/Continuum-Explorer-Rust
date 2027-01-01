@@ -1062,6 +1062,32 @@ pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge
     out_string(&mut env, &json)
 }
 
+
+/// In-app updater decision (wave 3): parse+validate a version.json
+/// manifest in Rust and decide update availability. Returns decision
+/// JSON (with updateAvailable flag) or "" when invalid/untrusted —
+/// Kotlin then tries its fallback parser or treats it as no-result.
+#[no_mangle]
+pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge_nativeUpdateDecision<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    manifest_json: JString<'local>,
+    current_code: jlong,
+    current_name: JString<'local>,
+) -> JString<'local> {
+    let manifest_json = read_string(&mut env, &manifest_json);
+    let current_name = read_string(&mut env, &current_name);
+    let json = guard(String::new(), || {
+        match continuum_core::updater::decide_update(&manifest_json, current_code, &current_name) {
+            Some(decision) => serde_json::to_string(&decision).unwrap_or_default(),
+            None => String::new(),
+        }
+    });
+    out_string(&mut env, &json)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

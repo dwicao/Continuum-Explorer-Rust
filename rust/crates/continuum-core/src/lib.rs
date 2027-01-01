@@ -5,6 +5,7 @@
 
 pub mod mounts;
 pub mod sort;
+pub mod updater;
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
