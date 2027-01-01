@@ -15,6 +15,7 @@ import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
@@ -24,6 +25,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
@@ -47,6 +50,10 @@ import com.troikoss.continuum_explorer.managers.FileOperationsManager
 import com.troikoss.continuum_explorer.managers.SettingsManager
 import com.troikoss.continuum_explorer.managers.ThemeShape
 import com.troikoss.continuum_explorer.managers.ThemeTopMode
+import com.troikoss.continuum_explorer.managers.AutoSorter
+import com.troikoss.continuum_explorer.ui.dex.DeXDialogHost
+import com.troikoss.continuum_explorer.ui.dex.DexDialog
+import com.troikoss.continuum_explorer.ui.dex.dexShortcuts
 import com.troikoss.continuum_explorer.model.LibraryItem
 import com.troikoss.continuum_explorer.model.NavSection
 import com.troikoss.continuum_explorer.model.NetworkConnection
@@ -103,6 +110,16 @@ fun FileExplorer(
     // --- Tab Management ---
     val tabs = remember { mutableStateListOf<FileExplorerState>() }
     var selectedTabIndex by remember { mutableIntStateOf(0) }
+
+    // --- DeX desktop features (wave 4) ---
+    var dexDialog by remember { mutableStateOf<DexDialog?>(null) }
+    var dualPane by remember { mutableStateOf(false) }
+    val secondPaneState = remember { FileExplorerState(context, scope) }
+    val dexFocusRequester = remember { FocusRequester() }
+    LaunchedEffect(Unit) {
+        AutoSorter.start(context, scope)
+        runCatching { dexFocusRequester.requestFocus() }
+    }
 
     fun createNewTabState(ctx: Context, scp: CoroutineScope): FileExplorerState {
         return FileExplorerState(ctx, scp).apply {
@@ -237,6 +254,13 @@ fun FileExplorer(
         appState.triggerLoad()
     }
 
+    LaunchedEffect(
+        dualPane, secondPaneState.currentPath, secondPaneState.currentSafUri,
+        secondPaneState.libraryItem, secondPaneState.currentArchiveFile
+    ) {
+        if (dualPane) secondPaneState.triggerLoad()
+    }
+
     BackHandler(enabled = appState.canGoBack || appState.selectionManager.selectedItems.isNotEmpty()) {
         if (appState.selectionManager.selectedItems.isNotEmpty()) {
             appState.selectionManager.clear()
@@ -259,6 +283,21 @@ fun FileExplorer(
         Box(
             modifier = Modifier
                 .fillMaxSize()
+                .focusRequester(dexFocusRequester)
+                .focusable()
+                .dexShortcuts(
+                    onDialog = { dexDialog = it },
+                    onQuickLook = { dexDialog = DexDialog.QuickLook },
+                    onToggleDualPane = {
+                        if (!dualPane) {
+                            secondPaneState.navigateTo(
+                                appState.currentPath ?: appState.storageRoot, null, addToHistory = false
+                            )
+                        }
+                        dualPane = !dualPane
+                    },
+                    hasLeadItem = { appState.selectionManager.leadItem != null },
+                )
                 .background(extendedColors.background)
                 .pointerInput(Unit) {
                     awaitPointerEventScope {
@@ -370,6 +409,7 @@ fun FileExplorer(
                                         end = innerPadding.calculateEndPadding(LayoutDirection.Ltr)
                                     ),
                                 appState = appState,
+                                secondPaneState = if (dualPane) secondPaneState else null,
                                 style = style,
                                 isInWindowMode = isInWindowMode,
                                 onAddStorage = { safLauncher.launch(null) },
@@ -455,6 +495,20 @@ fun FileExplorer(
                             .padding(bottom = if (showBottomBar) 140.dp else 80.dp),
                         backgroundColor = extendedColors.sidebarBackground,
                         contentColor = extendedColors.textColor
+                    )
+
+                    DeXDialogHost(
+                        dialog = dexDialog,
+                        appState = appState,
+                        onDialog = { dexDialog = it },
+                        onToggleDualPane = {
+                            if (!dualPane) {
+                                secondPaneState.navigateTo(
+                                    appState.currentPath ?: appState.storageRoot, null, addToHistory = false
+                                )
+                            }
+                            dualPane = !dualPane
+                        },
                     )
                 }
             }
@@ -557,6 +611,7 @@ private fun ExplorerTopBar(
 private fun ExplorerBody(
     modifier: Modifier = Modifier,
     appState: FileExplorerState,
+    secondPaneState: FileExplorerState? = null,
     style: FileExplorerStyle,
     isInWindowMode: Boolean = false,
     onAddStorage: () -> Unit,
@@ -710,7 +765,24 @@ private fun ExplorerBody(
                     )
                     .hazeBackground(hazeState)
             ) {
-                FileContent(appState = appState, isInWindowMode = isInWindowMode, onAddStorage = onAddStorage)
+                if (secondPaneState != null) {
+                    Row(modifier = Modifier.fillMaxSize()) {
+                        Box(modifier = Modifier.weight(1f).fillMaxSize()) {
+                            FileContent(appState = appState, isInWindowMode = isInWindowMode, onAddStorage = onAddStorage)
+                        }
+                        Box(
+                            modifier = Modifier
+                                .width(2.dp)
+                                .fillMaxHeight()
+                                .background(MaterialTheme.colorScheme.outlineVariant)
+                        )
+                        Box(modifier = Modifier.weight(1f).fillMaxSize()) {
+                            FileContent(appState = secondPaneState, isInWindowMode = isInWindowMode, onAddStorage = onAddStorage)
+                        }
+                    }
+                } else {
+                    FileContent(appState = appState, isInWindowMode = isInWindowMode, onAddStorage = onAddStorage)
+                }
             }
 
             // Details Pane

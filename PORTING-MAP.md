@@ -27,7 +27,16 @@ upgrade in the own FTP client), HTTPS WebDAV (reqwest blocking), SFTP
 audio-tag scans, and duration formatting. Sort keys are cached once per
 sort (no per-compare allocations). The engine is built with NDK r28 and
 the release `.so` is verified 16 KB-aligned in CI (Play requirement
-from Feb 2027). Wave 3 added the in-app updater: `version.json` decision logic (parse,
+from Feb 2027). Wave 4 (DeX desktop roadmap) added streaming Rust op sessions
+(scan/copy/search/content/dedupe/diff) in `continuum-fs::ops` with a
+poll-drain JNI surface (`nativeOpOpen/Poll/Pause/Resume/Cancel/Entries/
+Result/Close`) consumed as Kotlin Flows via `RustOps`; TAR-family archives
+(`tar`+`flate2`+`zstd`) in `continuum-archive`; and a dependency-free LAN
+share HTTP server in `continuum-network::lan`. Kotlin additions are the
+DeX UI (`ui/dex/DeXDialogs.kt`), the `AutoSorter` rules manager, and the
+APK inspector section — all presentation/Android-API bound (MUST-KOTLIN),
+with every heavy operation delegated to the Rust sessions.
+Wave 3 added the in-app updater: `version.json` decision logic (parse,
 URL allowlist, version comparison) in `continuum-core::updater` with a
 Kotlin fallback parser; fetch/download/verify/install and all UI stay
 Kotlin (`UpdateManager`, `AppUpdateHost`). The manifest is served from

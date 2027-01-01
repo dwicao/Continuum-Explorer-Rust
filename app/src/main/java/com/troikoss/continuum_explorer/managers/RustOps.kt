@@ -1,0 +1,202 @@
+package com.troikoss.continuum_explorer.managers
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.flowOn
+import org.json.JSONArray
+import org.json.JSONObject
+
+/**
+ * Kotlin side of the wave-4 streaming op sessions.
+ *
+ * Rust owns worker threads; Kotlin polls via [RustBridge.opPoll] on IO and
+ * surfaces a cold [Flow] — cancelling collection cancels the Rust session and
+ * closes it. All event payloads arrive as JSON from the JNI layer.
+ */
+object RustOps {
+
+    sealed interface OpEvent {
+        data class Progress(
+            val scannedFiles: Long,
+            val scannedBytes: Long,
+            val totalFiles: Long?,
+            val totalBytes: Long?,
+            val skipped: Long,
+        ) : OpEvent
+
+        data class Hit(
+            val path: String,
+            val name: String,
+            val isDir: Boolean,
+            val size: Long,
+            val mtimeMs: Long,
+            val score: Float,
+        ) : OpEvent
+
+        data class ContentHit(val path: String, val line: Long, val snippet: String) : OpEvent
+        data class Group(val size: Long, val files: List<String>) : OpEvent
+        data class DiffEntry(val path: String, val kind: String) : OpEvent
+        data class Done(val files: Long, val bytes: Long) : OpEvent
+        data class Error(val message: String) : OpEvent
+    }
+
+    data class ScanEntry(
+        val path: String,
+        val name: String,
+        val isDir: Boolean,
+        val size: Long,
+        val mtimeMs: Long,
+    )
+
+    internal fun parseEvent(o: JSONObject): OpEvent = when (o.optString("type")) {
+        "progress" -> OpEvent.Progress(
+            scannedFiles = o.optLong("scannedFiles"),
+            scannedBytes = o.optLong("scannedBytes"),
+            totalFiles = if (o.isNull("totalFiles")) null else o.optLong("totalFiles"),
+            totalBytes = if (o.isNull("totalBytes")) null else o.optLong("totalBytes"),
+            skipped = o.optLong("skipped"),
+        )
+        "hit" -> OpEvent.Hit(
+            path = o.optString("path"),
+            name = o.optString("name"),
+            isDir = o.optBoolean("isDir"),
+            size = o.optLong("size"),
+            mtimeMs = o.optLong("mtimeMs"),
+            score = o.optDouble("score", 0.0).toFloat(),
+        )
+        "contentHit" -> OpEvent.ContentHit(
+            path = o.optString("path"),
+            line = o.optLong("line"),
+            snippet = o.optString("snippet"),
+        )
+        "group" -> {
+            val arr = o.optJSONArray("files") ?: JSONArray()
+            OpEvent.Group(
+                size = o.optLong("size"),
+                files = List(arr.length()) { arr.optString(it) },
+            )
+        }
+        "diff" -> OpEvent.DiffEntry(path = o.optString("path"), kind = o.optString("kind"))
+        "done" -> OpEvent.Done(files = o.optLong("files"), bytes = o.optLong("bytes"))
+        else -> OpEvent.Error(o.optString("message", "unknown error"))
+    }
+
+    fun open(config: JSONObject): Long = RustBridge.opOpen(config.toString())
+
+    fun events(sessionId: Long): Flow<OpEvent> = callbackFlow {
+        if (sessionId == 0L) {
+            trySend(OpEvent.Error("Rust engine unavailable"))
+            close()
+            return@callbackFlow
+        }
+        var finished = false
+        while (!finished) {
+            val raw = RustBridge.opPoll(sessionId, 256)
+            try {
+                val arr = JSONArray(raw)
+                for (i in 0 until arr.length()) {
+                    val ev = parseEvent(arr.getJSONObject(i))
+                    if (ev is OpEvent.Done || ev is OpEvent.Error) finished = true
+                    trySend(ev)
+                }
+            } catch (_: Exception) {
+                // keep polling; a malformed batch must not kill the stream
+            }
+            if (!finished) delay(70)
+        }
+        close()
+        awaitClose {
+            RustBridge.opCancel(sessionId)
+            RustBridge.opClose(sessionId)
+        }
+    }.flowOn(Dispatchers.IO)
+
+    fun pause(sessionId: Long): Boolean = RustBridge.opPause(sessionId)
+    fun resume(sessionId: Long): Boolean = RustBridge.opResume(sessionId)
+    fun cancel(sessionId: Long): Boolean = RustBridge.opCancel(sessionId)
+    fun close(sessionId: Long) = RustBridge.opClose(sessionId)
+
+    /** One page of a scan session's entries plus the total count. */
+    fun entriesPage(sessionId: Long, offset: Int, limit: Int): Pair<Long, List<ScanEntry>> {
+        val raw = RustBridge.opEntriesJson(sessionId, offset, limit) ?: return 0L to emptyList()
+        return try {
+            val o = JSONObject(raw)
+            val arr = o.optJSONArray("entries") ?: JSONArray()
+            val list = List(arr.length()) { i ->
+                val e = arr.getJSONObject(i)
+                ScanEntry(
+                    path = e.optString("path"),
+                    name = e.optString("name"),
+                    isDir = e.optBoolean("isDir"),
+                    size = e.optLong("size"),
+                    mtimeMs = e.optLong("mtimeMs"),
+                )
+            }
+            o.optLong("total") to list
+        } catch (_: Exception) {
+            0L to emptyList()
+        }
+    }
+
+    fun resultJson(sessionId: Long): JSONObject? {
+        val raw = RustBridge.opResultJson(sessionId) ?: return null
+        return try {
+            JSONObject(raw)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    // --- Typed session starters ---
+
+    fun scan(roots: List<String>): Long =
+        open(JSONObject().put("kind", "scan").put("roots", JSONArray(roots)))
+
+    fun search(scanSession: Long, query: String, mode: String = "fuzzy", limit: Int = 500): Long =
+        open(
+            JSONObject()
+                .put("kind", "search")
+                .put("scanSession", scanSession)
+                .put("query", query)
+                .put("mode", mode)
+                .put("limit", limit)
+        )
+
+    fun contentSearch(roots: List<String>, needle: String, limit: Int = 500): Long =
+        open(
+            JSONObject()
+                .put("kind", "content")
+                .put("roots", JSONArray(roots))
+                .put("needle", needle)
+                .put("limit", limit)
+        )
+
+    fun copy(src: String, dstDir: String, conflict: String = "skip"): Long =
+        open(
+            JSONObject()
+                .put("kind", "copy")
+                .put("src", src)
+                .put("dstDir", dstDir)
+                .put("conflict", conflict)
+        )
+
+    fun dedupe(scanSession: Long = 0, roots: List<String> = emptyList()): Long =
+        open(
+            JSONObject()
+                .put("kind", "dedupe")
+                .put("scanSession", scanSession)
+                .put("roots", JSONArray(roots))
+        )
+
+    fun diff(left: String, right: String, hash: Boolean = false): Long =
+        open(
+            JSONObject()
+                .put("kind", "diff")
+                .put("left", left)
+                .put("right", right)
+                .put("hash", hash)
+        )
+}

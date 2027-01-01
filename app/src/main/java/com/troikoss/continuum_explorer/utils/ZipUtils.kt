@@ -49,6 +49,11 @@ object ZipUtils {
                     if (source is File) get7zEntriesFile(source)
                     else get7zEntriesUri(context, source as Uri)
                 }
+                name.endsWith(".tar") || name.endsWith(".tar.gz") || name.endsWith(".tgz") ||
+                    name.endsWith(".tar.zst") || name.endsWith(".tzst") -> {
+                    if (source is File) getTarEntriesFile(source)
+                    else getTarEntriesUri(context, source as Uri)
+                }
                 else -> emptyList()
             }
             
@@ -76,7 +81,7 @@ object ZipUtils {
 
     fun isArchive(file: UniversalFile): Boolean {
         val name = file.name.lowercase()
-        return name.endsWith(".zip") || name.endsWith(".7z") || name.endsWith(".rar") || name.endsWith(".tar") || name.endsWith(".gz")
+        return name.endsWith(".zip") || name.endsWith(".7z") || name.endsWith(".rar") || name.endsWith(".tar") || name.endsWith(".gz") || name.endsWith(".tar.gz") || name.endsWith(".tgz") || name.endsWith(".tar.zst") || name.endsWith(".tzst")
     }
 
     private fun getName(context: Context, source: Any): String {
@@ -252,6 +257,47 @@ object ZipUtils {
         return list
     }
 
+    // TAR family (.tar/.tar.gz/.tgz/.tar.zst): Rust continuum-archive first.
+    private fun getTarEntriesFile(file: File): List<RawEntry> {
+        val list = ArrayList<RawEntry>()
+        RustBridge.tarListJson(file.absolutePath)?.let { json ->
+            try {
+                val arr = org.json.JSONArray(json)
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    list.add(
+                        RawEntry(
+                            o.optString("name"),
+                            o.optBoolean("is_dir"),
+                            o.optLong("mtime_ms"),
+                            o.optLong("size").coerceAtLeast(0),
+                        )
+                    )
+                }
+                return list
+            } catch (_: Exception) {
+                list.clear()
+            }
+        }
+        return list
+    }
+
+    private fun getTarEntriesUri(context: Context, uri: Uri): List<RawEntry> {
+        val list = ArrayList<RawEntry>()
+        var cacheFile: File? = null
+        try {
+            cacheFile = copyToCache(context, uri)
+            if (cacheFile != null && cacheFile.exists()) {
+                list.addAll(getTarEntriesFile(cacheFile))
+            }
+        } catch (e: Throwable) {
+            e.printStackTrace()
+        } finally {
+            cacheFile?.delete()
+        }
+        return list
+    }
+
     private suspend fun getZipEntriesUri(context: Context, uri: Uri): List<RawEntry> {
         val list = ArrayList<RawEntry>(1000)
         var pfd: ParcelFileDescriptor? = null
@@ -387,6 +433,28 @@ object ZipUtils {
                     if (archiveSource is Uri) file.delete()
                     return@withContext null
                 }
+            }
+
+            if (name.endsWith(".tar") || name.endsWith(".tar.gz") || name.endsWith(".tgz") ||
+                name.endsWith(".tar.zst") || name.endsWith(".tzst")) {
+                val file = if (archiveSource is File) archiveSource else copyToCache(context, archiveSource as Uri)
+                if (file == null || !file.exists()) return@withContext null
+                val rustTmp = File.createTempFile("tarentry-", ".tmp", context.cacheDir)
+                if (RustBridge.tarExtract(file.absolutePath, entryPath, rustTmp.absolutePath)) {
+                    return@withContext object : InputStream() {
+                        private val delegate = java.io.FileInputStream(rustTmp)
+                        override fun read(): Int = delegate.read()
+                        override fun read(b: ByteArray, off: Int, len: Int): Int = delegate.read(b, off, len)
+                        override fun close() {
+                            try { delegate.close() } catch (_: Throwable) {}
+                            rustTmp.delete()
+                            if (archiveSource is Uri) file.delete()
+                        }
+                    }
+                }
+                rustTmp.delete()
+                if (archiveSource is Uri) file.delete()
+                return@withContext null
             }
 
             val zipFile = when (archiveSource) {

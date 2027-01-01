@@ -37,6 +37,7 @@ import com.troikoss.continuum_explorer.model.UniversalFile
 import com.troikoss.continuum_explorer.utils.FileExplorerState
 import com.troikoss.continuum_explorer.utils.IconHelper.FileThumbnail
 import com.troikoss.continuum_explorer.utils.IconHelper.FolderPreview
+import com.troikoss.continuum_explorer.ui.dex.ApkInspectorSection
 import com.troikoss.continuum_explorer.utils.fadingEdge
 import com.troikoss.continuum_explorer.utils.getFileType
 import com.troikoss.continuum_explorer.utils.getImageResolution
@@ -190,6 +191,9 @@ fun DetailsPane(
                             text = stringResource(R.string.details_duration, duration),
                             fontSize = 14.sp
                         )
+                    }
+                    if (file.name.lowercase().endsWith(".apk")) {
+                        file.fileRef?.let { ApkInspectorSection(it) }
                     }
                 }
             }

@@ -204,3 +204,165 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 }
+
+// ---------------------------------------------------------------------------
+// TAR family: .tar, .tar.gz/.tgz (flate2), .tar.zst (zstd).
+// Entry names/mtimes mirror the ZIP info shape above.
+// ---------------------------------------------------------------------------
+
+enum TarKind {
+    Plain,
+    Gzip,
+    Zstd,
+}
+
+fn tar_kind(path: &str) -> TarKind {
+    let lower = path.to_lowercase();
+    if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+        TarKind::Gzip
+    } else if lower.ends_with(".tar.zst") || lower.ends_with(".tzst") {
+        TarKind::Zstd
+    } else {
+        TarKind::Plain
+    }
+}
+
+fn open_tar(path: &str) -> Result<Box<dyn std::io::Read>> {
+    let file = File::open(path)?;
+    Ok(match tar_kind(path) {
+        TarKind::Plain => Box::new(file),
+        TarKind::Gzip => Box::new(flate2::read::GzDecoder::new(file)),
+        TarKind::Zstd => Box::new(zstd::stream::read::Decoder::new(file)?),
+    })
+}
+
+/// True when `path` looks like a supported tar archive name.
+pub fn is_tar_name(path: &str) -> bool {
+    let lower = path.to_lowercase();
+    lower.ends_with(".tar")
+        || lower.ends_with(".tar.gz")
+        || lower.ends_with(".tgz")
+        || lower.ends_with(".tar.zst")
+        || lower.ends_with(".tzst")
+}
+
+pub fn list_tar(path: &str) -> Result<Vec<ZipEntryInfo>> {
+    let reader = open_tar(path)?;
+    let mut archive = tar::Archive::new(reader);
+    let mut out = Vec::new();
+    for entry in archive.entries()? {
+        let entry = entry?;
+        let header = entry.header();
+        let is_dir = header.entry_type().is_dir();
+        let name = entry.path()?.to_string_lossy().into_owned();
+        let mtime_ms = header.mtime().map(|t| (t * 1000) as i64).unwrap_or(0);
+        out.push(entry_info(
+            &name,
+            is_dir,
+            header.size().unwrap_or(0),
+            0,
+            mtime_ms,
+        ));
+    }
+    Ok(out)
+}
+
+pub fn extract_tar_entry(archive_path: &str, entry_name: &str, dest_path: &str) -> Result<()> {
+    let reader = open_tar(archive_path)?;
+    let mut archive = tar::Archive::new(reader);
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let name = entry.path()?.to_string_lossy().into_owned();
+        if name == entry_name {
+            if let Some(parent) = Path::new(dest_path).parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+            let mut out = File::create(dest_path)?;
+            io::copy(&mut entry, &mut out).map_err(continuum_core::Error::from)?;
+            return Ok(());
+        }
+    }
+    Err(continuum_core::Error(format!("tar entry missing: {entry_name}")))
+}
+
+#[cfg(test)]
+mod tar_tests {
+    use super::*;
+
+    #[test]
+    fn tar_gzip_and_zstd_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("continuum-tar-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Plain tar.
+        let plain = dir.join("a.tar");
+        {
+            let file = File::create(&plain).unwrap();
+            let mut builder = tar::Builder::new(file);
+            let data = b"plain-data";
+            let mut h = tar::Header::new_gnu();
+            h.set_size(data.len() as u64);
+            h.set_mode(0o644);
+            builder.append_data(&mut h, "inside/hello.txt", &data[..]).unwrap();
+            builder.finish().unwrap();
+        }
+        let list = list_tar(&plain.to_string_lossy()).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "inside/hello.txt");
+        assert_eq!(list[0].size, 10);
+        let out = dir.join("out-plain.txt");
+        extract_tar_entry(&plain.to_string_lossy(), "inside/hello.txt", &out.to_string_lossy()).unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), b"plain-data");
+
+        // tar.gz
+        let gz = dir.join("a.tar.gz");
+        {
+            let file = File::create(&gz).unwrap();
+            let enc = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+            let mut builder = tar::Builder::new(enc);
+            let data = b"gzipped-data";
+            let mut h = tar::Header::new_gnu();
+            h.set_size(data.len() as u64);
+            h.set_mode(0o644);
+            builder.append_data(&mut h, "g.txt", &data[..]).unwrap();
+            builder.finish().unwrap();
+            let _ = builder.into_inner().map(|mut e| {
+                use std::io::Write as _;
+                let _ = e.flush();
+                e
+            });
+        }
+        let list = list_tar(&gz.to_string_lossy()).unwrap();
+        assert_eq!(list[0].name, "g.txt");
+        let out = dir.join("out-gz.txt");
+        extract_tar_entry(&gz.to_string_lossy(), "g.txt", &out.to_string_lossy()).unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), b"gzipped-data");
+
+        // tar.zst
+        let zst = dir.join("a.tar.zst");
+        {
+            let file = File::create(&zst).unwrap();
+            let enc = zstd::stream::write::Encoder::new(file, 3).unwrap();
+            let mut builder = tar::Builder::new(enc);
+            let data = b"zstd-data";
+            let mut h = tar::Header::new_gnu();
+            h.set_size(data.len() as u64);
+            h.set_mode(0o644);
+            builder.append_data(&mut h, "z.txt", &data[..]).unwrap();
+            builder.finish().unwrap();
+            builder
+                .into_inner()
+                .and_then(|enc| enc.finish())
+                .unwrap();
+        }
+        let list = list_tar(&zst.to_string_lossy()).unwrap();
+        assert_eq!(list[0].name, "z.txt");
+        let out = dir.join("out-zst.txt");
+        extract_tar_entry(&zst.to_string_lossy(), "z.txt", &out.to_string_lossy()).unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), b"zstd-data");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

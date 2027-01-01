@@ -794,7 +794,10 @@ fun NavigationPane(
                             path = volume.path,
                             onNavigate = onNavigate,
                             customIcon = volume.customIcon,
-                            isMinimized = isMinimized
+                            isMinimized = isMinimized,
+                            onEject = if (volume.section is NavSection.RemovableVolume) {
+                                { ejectRemovableVolume(context, (volume.section as NavSection.RemovableVolume).volumeIndex) }
+                            } else null
                         )
 
                     }
@@ -2638,6 +2641,34 @@ private fun NavNetworkItem(
 /**
  * Item for Storage that shows a progress bar and usage details.
  */
+private fun ejectRemovableVolume(context: android.content.Context, volumeIndex: Int) {
+    val sm = context.getSystemService(android.content.Context.STORAGE_SERVICE) as? android.os.storage.StorageManager
+    val volume = sm?.storageVolumes?.getOrNull(volumeIndex)
+    val uuid = volume?.uuid
+    var done = false
+    if (uuid != null && sm != null) {
+        done = runCatching {
+            val m = sm.javaClass.getMethod("unmount", String::class.java)
+            m.isAccessible = true
+            m.invoke(sm, uuid)
+            true
+        }.getOrDefault(false)
+    }
+    android.widget.Toast.makeText(
+        context,
+        if (done) "Drive ejected safely" else "Eject is blocked by Android for this device - use Settings > Storage to eject",
+        android.widget.Toast.LENGTH_LONG
+    ).show()
+    if (!done) {
+        runCatching {
+            context.startActivity(
+                android.content.Intent(android.provider.Settings.ACTION_MEMORY_CARD_SETTINGS)
+                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        }
+    }
+}
+
 @Composable
 private fun NavStorageItem(
     label: String,
@@ -2651,7 +2682,8 @@ private fun NavStorageItem(
     path: File?,
     modifier: Modifier = Modifier,
     onNavigate: () -> Unit = {},
-    customIcon: Int? = null
+    customIcon: Int? = null,
+    onEject: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     var expandedMenu by remember { mutableStateOf(false) }
@@ -2759,6 +2791,18 @@ private fun NavStorageItem(
                     onClick = onClick,
                     icon = iconContent,
                     badge = {
+                        if (onEject != null) {
+                            IconButton(
+                                onClick = onEject,
+                                modifier = Modifier.size(28.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Eject,
+                                    contentDescription = "Eject drive",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
                         if (path != null) {
                             IconButton(
                                 onClick = { expandedTree = !expandedTree },

@@ -11,7 +11,7 @@ android {
         applicationId = "com.troikoss.continuum_explorer_memories"
         minSdk = 28
         targetSdk = 37
-        versionCode = 55
+        versionCode = 56
         versionName = "10.1" //Remember to change versionCode number in every update!
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -61,6 +61,7 @@ dependencies {
     implementation(libs.androidx.media3.ui)
     implementation(libs.androidx.media3.session)
     implementation(libs.coil.compose)
+    implementation(libs.zxing.core)
     implementation(libs.coil.gif)
     implementation(libs.coil.video)
     implementation(libs.androidx.compose.material.icons.extended)

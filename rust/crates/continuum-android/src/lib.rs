@@ -1104,3 +1104,253 @@ mod tests {
         assert_eq!(guard(3, || 3), 3);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Streaming op sessions (wave 4): scan / copy / search / content / dedupe /
+// diff. Kotlin owns the Flow; Rust owns the worker threads. Poll-drain
+// keeps JNI thread-safe (no upcalls into the VM from Rust threads).
+// ---------------------------------------------------------------------------
+
+fn op_event_to_json(event: &continuum_fs::ops::OpEvent) -> serde_json::Value {
+    use continuum_fs::ops::OpEvent;
+    match event {
+        OpEvent::Progress {
+            scanned_files,
+            scanned_bytes,
+            total_files,
+            total_bytes,
+            skipped,
+        } => serde_json::json!({
+            "type": "progress",
+            "scannedFiles": scanned_files,
+            "scannedBytes": scanned_bytes,
+            "totalFiles": total_files,
+            "totalBytes": total_bytes,
+            "skipped": skipped,
+        }),
+        OpEvent::Hit {
+            path,
+            name,
+            is_dir,
+            size,
+            mtime_ms,
+            score,
+        } => serde_json::json!({
+            "type": "hit",
+            "path": path,
+            "name": name,
+            "isDir": is_dir,
+            "size": size,
+            "mtimeMs": mtime_ms,
+            "score": score,
+        }),
+        OpEvent::ContentHit { path, line, snippet } => serde_json::json!({
+            "type": "contentHit",
+            "path": path,
+            "line": line,
+            "snippet": snippet,
+        }),
+        OpEvent::Group { size, files } => serde_json::json!({
+            "type": "group",
+            "size": size,
+            "files": files,
+        }),
+        OpEvent::DiffEntry { path, kind } => serde_json::json!({
+            "type": "diff",
+            "path": path,
+            "kind": kind,
+        }),
+        OpEvent::Done { files, bytes } => serde_json::json!({
+            "type": "done",
+            "files": files,
+            "bytes": bytes,
+        }),
+        OpEvent::Error { message } => serde_json::json!({
+            "type": "error",
+            "message": message,
+        }),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge_nativeOpOpen<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JObject<'local>,
+    config_json: JString<'local>,
+) -> jlong {
+    let config = read_string(&mut env, &config_json);
+    let id = std::panic::catch_unwind(|| continuum_fs::ops::open_op(&config));
+    match id {
+        Ok(v) => v as jlong,
+        Err(_) => 0,
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge_nativeOpPoll<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JObject<'local>,
+    session_id: jlong,
+    max_events: jint,
+) -> JString<'local> {
+    let result = std::panic::catch_unwind(|| {
+        let events = continuum_fs::ops::poll_op(session_id as u64, max_events.max(1) as usize);
+        let arr: Vec<serde_json::Value> = events.iter().map(op_event_to_json).collect();
+        serde_json::Value::Array(arr).to_string()
+    });
+    let text = result.unwrap_or_else(|_| "[]".to_string());
+    out_string(&mut env, &text)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge_nativeOpPause<'local>(
+    _env: JNIEnv<'local>,
+    _class: JObject<'local>,
+    session_id: jlong,
+) -> jboolean {
+    let ok = std::panic::catch_unwind(|| continuum_fs::ops::pause_op(session_id as u64));
+    if ok.unwrap_or(false) { 1 as jboolean } else { 0 as jboolean }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge_nativeOpResume<'local>(
+    _env: JNIEnv<'local>,
+    _class: JObject<'local>,
+    session_id: jlong,
+) -> jboolean {
+    let ok = std::panic::catch_unwind(|| continuum_fs::ops::resume_op(session_id as u64));
+    if ok.unwrap_or(false) { 1 as jboolean } else { 0 as jboolean }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge_nativeOpCancel<'local>(
+    _env: JNIEnv<'local>,
+    _class: JObject<'local>,
+    session_id: jlong,
+) -> jboolean {
+    let ok = std::panic::catch_unwind(|| continuum_fs::ops::cancel_op(session_id as u64));
+    if ok.unwrap_or(false) { 1 as jboolean } else { 0 as jboolean }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge_nativeOpEntries<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JObject<'local>,
+    session_id: jlong,
+    offset: jint,
+    limit: jint,
+) -> JString<'local> {
+    let result = std::panic::catch_unwind(|| {
+        let (total, page) = continuum_fs::ops::op_entries(
+            session_id as u64,
+            offset.max(0) as usize,
+            limit.max(1) as usize,
+        );
+        let entries: Vec<serde_json::Value> = page
+            .iter()
+            .map(|e| {
+                serde_json::json!({
+                    "path": e.path,
+                    "name": e.name,
+                    "isDir": e.is_dir,
+                    "size": e.size,
+                    "mtimeMs": e.mtime_ms,
+                })
+            })
+            .collect();
+        serde_json::json!({"total": total, "entries": entries}).to_string()
+    });
+    let text = result.unwrap_or_else(|_| "{\"total\":0,\"entries\":[]}".to_string());
+    out_string(&mut env, &text)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge_nativeOpResult<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JObject<'local>,
+    session_id: jlong,
+) -> JString<'local> {
+    let result = std::panic::catch_unwind(|| {
+        continuum_fs::ops::op_result(session_id as u64)
+            .map(|v| v.to_string())
+            .unwrap_or_default()
+    });
+    let text = result.unwrap_or_default();
+    out_string(&mut env, &text)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge_nativeOpClose<'local>(
+    _env: JNIEnv<'local>,
+    _class: JObject<'local>,
+    session_id: jlong,
+) {
+    let _ = std::panic::catch_unwind(|| continuum_fs::ops::close_op(session_id as u64));
+}
+
+// ---------------------------------------------------------------------------
+// LAN share server (wave 4): tiny blocking HTTP/1.1 server living in
+// continuum-network; started/stopped from Kotlin while the share dialog is
+// open. Port 0 = let the OS pick; the actual port is returned.
+// ---------------------------------------------------------------------------
+
+#[no_mangle]
+pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge_nativeLanStart<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JObject<'local>,
+    root: JString<'local>,
+    port: jint,
+) -> jint {
+    let root = read_string(&mut env, &root);
+    let result = std::panic::catch_unwind(|| {
+        continuum_network::lan::start_server(&root, port.max(0) as u16)
+            .map(|actual| actual as jint)
+            .unwrap_or(-1)
+    });
+    result.unwrap_or(-1)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge_nativeLanStop<'local>(
+    _env: JNIEnv<'local>,
+    _class: JObject<'local>,
+) {
+    let _ = std::panic::catch_unwind(continuum_network::lan::stop_server);
+}
+
+// ---------------------------------------------------------------------------
+// TAR family (wave 4): .tar / .tar.gz / .tar.zst via continuum-archive.
+// ---------------------------------------------------------------------------
+
+#[no_mangle]
+pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge_nativeTarList<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JObject<'local>,
+    path: JString<'local>,
+) -> JString<'local> {
+    let path = read_string(&mut env, &path);
+    let result = std::panic::catch_unwind(|| {
+        continuum_archive::list_tar(&path)
+            .map(|entries| serde_json::to_string(&entries).unwrap_or_default())
+            .unwrap_or_default()
+    });
+    let text = result.unwrap_or_default();
+    out_string(&mut env, &text)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge_nativeTarExtract<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JObject<'local>,
+    archive: JString<'local>,
+    entry: JString<'local>,
+    dest: JString<'local>,
+) -> jboolean {
+    let archive = read_string(&mut env, &archive);
+    let entry = read_string(&mut env, &entry);
+    let dest = read_string(&mut env, &dest);
+    let ok = std::panic::catch_unwind(|| {
+        continuum_archive::extract_tar_entry(&archive, &entry, &dest).is_ok()
+    });
+    if ok.unwrap_or(false) { 1 as jboolean } else { 0 as jboolean }
+}

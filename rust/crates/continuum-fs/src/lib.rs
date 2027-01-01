@@ -4,6 +4,8 @@
 //! app-private roots) are the Kotlin shell's business (Shizuku/SAF); this
 //! crate refuses nothing itself — callers decide routing before calling.
 
+pub mod ops;
+
 use continuum_core::{CancellationToken, Result};
 use continuum_domain::FileEntry;
 use std::collections::HashSet;

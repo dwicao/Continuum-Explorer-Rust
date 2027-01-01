@@ -96,11 +96,23 @@ object RustBridge {
     private external fun nativeFsSetLastModified(path: String, ms: Long): Boolean
 
     private external fun nativeSevenZipList(path: String): String
+    private external fun nativeTarList(path: String): String
+    private external fun nativeTarExtract(archive: String, entry: String, dest: String): Boolean
     private external fun nativeSevenZipExtract(archive: String, entry: String, dest: String): Boolean
 
     private external fun nativeFormatDurationMs(ms: Long): String
     private external fun nativeScanAudioTags(paths: Array<String>): String
 
+    private external fun nativeOpOpen(configJson: String): Long
+    private external fun nativeOpPoll(sessionId: Long, maxEvents: Int): String
+    private external fun nativeOpPause(sessionId: Long): Boolean
+    private external fun nativeOpResume(sessionId: Long): Boolean
+    private external fun nativeOpCancel(sessionId: Long): Boolean
+    private external fun nativeOpEntries(sessionId: Long, offset: Int, limit: Int): String
+    private external fun nativeOpResult(sessionId: Long): String
+    private external fun nativeOpClose(sessionId: Long)
+    private external fun nativeLanStart(root: String, port: Int): Int
+    private external fun nativeLanStop()
     private external fun nativeUpdateDecision(manifestJson: String, currentCode: Long, currentName: String): String
 
     private external fun nativeSftpProbe(host: String, port: Int, user: String, pass: String): String
@@ -438,6 +450,100 @@ object RustBridge {
         } catch (t: Throwable) {
             false
         }
+    }
+
+    fun tarListJson(path: String): String? {
+        if (!available) return null
+        return try {
+            hit()
+            nativeTarList(path).takeIf { it.isNotEmpty() }
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
+    fun tarExtract(archive: String, entry: String, dest: String): Boolean {
+        if (!available) return false
+        return try {
+            hit()
+            nativeTarExtract(archive, entry, dest)
+        } catch (t: Throwable) {
+            false
+        }
+    }
+
+    // --- Streaming op sessions (wave 4) ---
+
+    fun opOpen(configJson: String): Long {
+        if (!available) return 0L
+        return try {
+            hit()
+            nativeOpOpen(configJson)
+        } catch (t: Throwable) {
+            0L
+        }
+    }
+
+    fun opPoll(sessionId: Long, maxEvents: Int): String {
+        if (!available || sessionId == 0L) return "[]"
+        return try {
+            nativeOpPoll(sessionId, maxEvents)
+        } catch (t: Throwable) {
+            "[]"
+        }
+    }
+
+    fun opPause(sessionId: Long): Boolean {
+        if (!available) return false
+        return try { nativeOpPause(sessionId) } catch (t: Throwable) { false }
+    }
+
+    fun opResume(sessionId: Long): Boolean {
+        if (!available) return false
+        return try { nativeOpResume(sessionId) } catch (t: Throwable) { false }
+    }
+
+    fun opCancel(sessionId: Long): Boolean {
+        if (!available) return false
+        return try { nativeOpCancel(sessionId) } catch (t: Throwable) { false }
+    }
+
+    fun opEntriesJson(sessionId: Long, offset: Int, limit: Int): String? {
+        if (!available || sessionId == 0L) return null
+        return try {
+            nativeOpEntries(sessionId, offset, limit).takeIf { it.isNotEmpty() }
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
+    fun opResultJson(sessionId: Long): String? {
+        if (!available || sessionId == 0L) return null
+        return try {
+            nativeOpResult(sessionId).takeIf { it.isNotEmpty() }
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
+    fun opClose(sessionId: Long) {
+        if (!available || sessionId == 0L) return
+        try { nativeOpClose(sessionId) } catch (_: Throwable) {}
+    }
+
+    fun lanStart(root: String, port: Int = 0): Int {
+        if (!available) return -1
+        return try {
+            hit()
+            nativeLanStart(root, port)
+        } catch (t: Throwable) {
+            -1
+        }
+    }
+
+    fun lanStop() {
+        if (!available) return
+        try { nativeLanStop() } catch (_: Throwable) {}
     }
 
     /** Kotlin-exact `%02d:%02d` / `%d:%02d:%02d` formatting, or null to format in Kotlin. */
