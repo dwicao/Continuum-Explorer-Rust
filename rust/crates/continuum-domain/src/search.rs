@@ -160,6 +160,32 @@ pub fn evaluate(
     }
 }
 
+/// Batch filter (wave-2 perf): parses the query ONCE and evaluates it
+/// against many entries — the JNI bridge uses this instead of one call
+/// (and one parse) per file. `mime_from_ext` is None here, so `kind:`
+/// terms follow the extension classification only; Kotlin keeps its
+/// MimeTypeMap-aware evaluation for `kind:` queries.
+pub fn filter_batch(
+    names: &[String],
+    is_dirs: &[bool],
+    mime_types: &[Option<String>],
+    query: &str,
+) -> Vec<bool> {
+    let expr = parse_query(query);
+    let n = names.len().min(is_dirs.len()).min(mime_types.len());
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        out.push(evaluate(
+            &expr,
+            &names[i],
+            is_dirs[i],
+            mime_types[i].as_deref(),
+            None,
+        ));
+    }
+    out
+}
+
 /// One-shot helper used by the JNI bridge: parse `query` and test one file.
 pub fn matches(
     name: &str,
@@ -209,6 +235,21 @@ mod tests {
         assert!(matches("pic.png", false, None, None, "kind:image"));
         assert!(!matches("pic.png", false, None, None, "kind:video"));
         assert!(matches("dir", true, None, None, "kind:folder"));
+    }
+
+    #[test]
+    fn batch_filter_parses_once() {
+        let names = vec!["holiday.jpg".to_string(), "report.pdf".to_string(), "holiday-notes.txt".to_string()];
+        let dirs = vec![false, false, false];
+        let mimes = vec![None, None, None];
+        assert_eq!(
+            filter_batch(&names, &dirs, &mimes, "holiday"),
+            vec![true, false, true]
+        );
+        assert_eq!(
+            filter_batch(&names, &dirs, &mimes, "holiday NOT jpg"),
+            vec![false, false, true]
+        );
     }
 
     #[test]

@@ -5,6 +5,7 @@
 //! FTPS/HTTPS, SFTP and SMB remain on the existing Kotlin libraries.
 
 pub mod ftp;
+pub mod sftp;
 pub mod webdav;
 
 use serde::Serialize;

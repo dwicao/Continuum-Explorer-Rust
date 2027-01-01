@@ -1,21 +1,82 @@
-//! Blocking FTP client (plain FTP, passive mode) — port of the protocol
-//! operations `FtpProvider` drives through commons-net: connect/login,
-//! LIST, RETR, STOR, DELE, MKD, RMD, RNFR/RNTO, SIZE.
-//! FTPS and active mode are intentionally unsupported here; the JNI layer
-//! returns no-result for them and Kotlin keeps its commons-net path.
+//! Blocking FTP client (passive mode) with optional FTPS upgrade — port
+//! of the protocol operations `FtpProvider` drives through commons-net:
+//! connect/login, LIST, RETR, STOR, DELE, MKD, RMD, RNFR/RNTO, SIZE.
+//! FTPS uses explicit AUTH TLS + PBSZ 0 + PROT P over rustls (ring
+//! provider, webpki roots). acceptUntrustedCerts connections return an
+//! error here so Kotlin keeps its trust-all commons-net path. Active
+//! mode is unsupported (JNI yields no-result; Kotlin falls back).
 
 use super::{current_year_utc, epoch_ms, month_from_name, RemoteEntry};
 use continuum_core::{err, Error, Result};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::Arc;
 use std::time::Duration;
+
+/// Control/data transport: plain TCP or a rustls TLS stream.
+enum DynStream {
+    Plain(TcpStream),
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+}
+
+impl Read for DynStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            DynStream::Plain(s) => s.read(buf),
+            DynStream::Tls(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for DynStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            DynStream::Plain(s) => s.write(buf),
+            DynStream::Tls(s) => s.write(buf),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            DynStream::Plain(s) => s.flush(),
+            DynStream::Tls(s) => s.flush(),
+        }
+    }
+}
+
+fn rustls_client_config() -> Result<Arc<rustls::ClientConfig>> {
+    let provider = rustls::crypto::ring::default_provider();
+    // rustls 0.23.49: with_root_certificates takes Arc<RootCertStore>.
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| Error(format!("tls versions: {e}")))?
+        .with_root_certificates(Arc::new(roots))
+        .with_no_client_auth();
+    Ok(Arc::new(config))
+}
+
+fn wrap_tls(
+    config: &Arc<rustls::ClientConfig>,
+    host: &str,
+    stream: TcpStream,
+) -> Result<DynStream> {
+    let server_name: rustls::pki_types::ServerName = host
+        .to_string()
+        .try_into()
+        .map_err(|_| Error(format!("invalid server name: {host}")))?;
+    let conn = rustls::ClientConnection::new(config.clone(), server_name)
+        .map_err(|e| Error(format!("tls client conn: {e}")))?;
+    Ok(DynStream::Tls(Box::new(rustls::StreamOwned::new(conn, stream))))
+}
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const IO_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub struct FtpClient {
-    reader: BufReader<TcpStream>,
-    writer: TcpStream,
+    reader: BufReader<DynStream>,
+    tls_config: Option<Arc<rustls::ClientConfig>>,
+    tls_host: String,
 }
 
 struct Response {
@@ -25,7 +86,18 @@ struct Response {
 }
 
 impl FtpClient {
-    pub fn connect(host: &str, port: u16, user: &str, password: &str) -> Result<Self> {
+    pub fn connect(
+        host: &str,
+        port: u16,
+        user: &str,
+        password: &str,
+        use_tls: bool,
+        accept_untrusted: bool,
+    ) -> Result<Self> {
+        if use_tls && accept_untrusted {
+            // Trust-all FTPS stays on the Kotlin commons-net path by design.
+            return err("unsupported-trust-all");
+        }
         let addr = (host, port)
             .to_socket_addrs()
             .map_err(|e| Error(format!("dns: {e}")))?
@@ -35,14 +107,30 @@ impl FtpClient {
             .map_err(|e| Error(format!("connect: {e}")))?;
         stream.set_read_timeout(Some(IO_TIMEOUT)).ok();
         stream.set_write_timeout(Some(IO_TIMEOUT)).ok();
-        let writer = stream.try_clone()?;
         let mut client = FtpClient {
-            reader: BufReader::new(stream),
-            writer,
+            reader: BufReader::new(DynStream::Plain(stream)),
+            tls_config: None,
+            tls_host: host.to_string(),
         };
         let greeting = client.read_response()?;
         if !(200..300).contains(&greeting.code) {
             return err(format!("server rejected connection ({})", greeting.code));
+        }
+        if use_tls {
+            client.command_expect("AUTH TLS", 234)?;
+            if !client.reader.buffer().is_empty() {
+                return err("tls-upgrade-buffered");
+            }
+            let config = rustls_client_config()?;
+            let inner = client.reader.into_inner();
+            let plain = match inner {
+                DynStream::Plain(s) => s,
+                DynStream::Tls(_) => return err("tls-upgrade-twice"),
+            };
+            client.reader = BufReader::new(wrap_tls(&config, host, plain)?);
+            client.tls_config = Some(config);
+            client.command_expect("PBSZ 0", 200)?;
+            client.command_expect("PROT P", 200)?;
         }
         let user_resp = client.command(&format!(
             "USER {}",
@@ -82,9 +170,10 @@ impl FtpClient {
     }
 
     fn command(&mut self, cmd: &str) -> Result<Response> {
-        self.writer.write_all(cmd.as_bytes())?;
-        self.writer.write_all(b"\r\n")?;
-        self.writer.flush()?;
+        let writer = self.reader.get_mut();
+        writer.write_all(cmd.as_bytes())?;
+        writer.write_all(b"\r\n")?;
+        writer.flush()?;
         self.read_response()
     }
 
@@ -96,8 +185,9 @@ impl FtpClient {
         Ok(resp)
     }
 
-    /// Enter passive mode and connect the data socket.
-    fn open_data(&mut self) -> Result<TcpStream> {
+    /// Enter passive mode and connect the data socket (TLS-wrapped when
+    /// the control connection negotiated FTPS with PROT P).
+    fn open_data(&mut self) -> Result<DynStream> {
         let resp = self.command_expect("PASV", 227)?;
         let (host, port) = parse_pasv(&resp.text).ok_or_else(|| Error("bad PASV reply".into()))?;
         let addr: std::net::SocketAddr = format!("{host}:{port}")
@@ -107,7 +197,14 @@ impl FtpClient {
             .map_err(|e| Error(format!("data connect: {e}")))?;
         stream.set_read_timeout(Some(IO_TIMEOUT)).ok();
         stream.set_write_timeout(Some(IO_TIMEOUT)).ok();
-        Ok(stream)
+        match &self.tls_config {
+            Some(config) => {
+                let config = config.clone();
+                let host = self.tls_host.clone();
+                wrap_tls(&config, &host, stream)
+            }
+            None => Ok(DynStream::Plain(stream)),
+        }
     }
 
     pub fn list(&mut self, path: &str) -> Result<Vec<RemoteEntry>> {

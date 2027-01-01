@@ -171,9 +171,10 @@ class FtpProvider(
     }
 
     override suspend fun listChildren(id: String): List<UniversalFile> = withContext(Dispatchers.IO) {
-        // Rust FTP engine first for plain passive FTP (continuum-network);
-        // FTPS / active mode / any Rust failure keeps the commons-net path.
-        if (!connection.useTls && connection.ftpPassiveMode) {
+        // Rust FTP engine first for passive mode (continuum-network;
+        // FTPS via rustls upgrade). Active mode / trust-all FTPS / any
+        // Rust failure keeps the commons-net path.
+        if (connection.ftpPassiveMode) {
             rustListChildren(id)?.let { return@withContext it }
         }
         mutex.withLock {
@@ -236,10 +237,10 @@ class FtpProvider(
     override fun createChild(parentId: String, name: String, isDirectory: Boolean): UniversalFile = runBlocking(Dispatchers.IO) {
         mutex.withLock {
             val path = joinPath(pathOf(parentId), name)
-            // Rust MKD for plain passive FTP directories; anything else
-            // (files, FTPS, active mode, Rust failure) uses commons-net.
-            val rustDone = isDirectory && !connection.useTls && connection.ftpPassiveMode &&
-                RustBridge.ftpMkdir(connection.host, rustPort(), connection.username, connection.password, path)
+            // Rust MKD for passive-mode directories; anything else
+            // (files, active mode, trust-all FTPS, Rust failure) uses commons-net.
+            val rustDone = isDirectory && connection.ftpPassiveMode &&
+                RustBridge.ftpMkdir(connection.host, rustPort(), connection.username, connection.password, path, connection.useTls, connection.acceptUntrustedCerts)
             if (!rustDone) {
                 withDataConnection { c ->
                     if (isDirectory) c.makeDirectory(path) else c.storeFile(path, "".byteInputStream())
@@ -282,6 +283,35 @@ class FtpProvider(
         if (source.provider !== this) {
             return super.copyFrom(source, destParentId, destName, onProgress)
         }
+        // Rust RETR+STOR via a temp file first (streaming; no whole-file
+        // buffer). Any Rust failure keeps the buffered path below.
+        if (connection.ftpPassiveMode) {
+            val srcPath = pathOf(source.providerId)
+            val dstPath = joinPath(pathOf(destParentId), destName)
+            val tmp = java.io.File.createTempFile("ftp-copy-", ".tmp")
+            try {
+                val rustCopied = withContext(Dispatchers.IO) {
+                    RustBridge.ftpDownload(
+                        connection.host, rustPort(), connection.username, connection.password,
+                        srcPath, tmp.absolutePath, connection.useTls, connection.acceptUntrustedCerts,
+                    ) && RustBridge.ftpUpload(
+                        connection.host, rustPort(), connection.username, connection.password,
+                        tmp.absolutePath, dstPath, connection.useTls, connection.acceptUntrustedCerts,
+                    )
+                }
+                if (rustCopied) {
+                    val len = tmp.length()
+                    onProgress(len)
+                    return UniversalFile(
+                        name = destName, isDirectory = false,
+                        lastModified = System.currentTimeMillis(), length = len,
+                        provider = this, providerId = makeId(dstPath), parentId = destParentId,
+                    )
+                }
+            } finally {
+                tmp.delete()
+            }
+        }
         // Same FTP connection: FTP allows only one data transfer at a time per control connection.
         // Buffer the source entirely before opening the upload stream.
         val bytes = withContext(Dispatchers.IO) {
@@ -317,10 +347,10 @@ class FtpProvider(
     }
 
     override fun delete(id: String): Boolean = runBlocking(Dispatchers.IO) {
-        // Rust DELE for plain passive FTP files; directories and any Rust
+        // Rust DELE for passive-mode files; directories and any Rust
         // failure fall through to the commons-net delete/removeDirectory.
-        if (!connection.useTls && connection.ftpPassiveMode &&
-            RustBridge.ftpDelete(connection.host, rustPort(), connection.username, connection.password, pathOf(id))
+        if (connection.ftpPassiveMode &&
+            RustBridge.ftpDelete(connection.host, rustPort(), connection.username, connection.password, pathOf(id), connection.useTls, connection.acceptUntrustedCerts)
         ) {
             return@runBlocking true
         }
@@ -331,6 +361,22 @@ class FtpProvider(
     }
 
     override fun move(id: String, destParentId: String, destName: String): UniversalFile? = runBlocking(Dispatchers.IO) {
+        // Rust RNFR/RNTO first (passive mode); failure keeps commons-net below.
+        if (connection.ftpPassiveMode &&
+            RustBridge.ftpRename(
+                connection.host, rustPort(), connection.username, connection.password,
+                pathOf(id), joinPath(pathOf(destParentId), destName),
+                connection.useTls, connection.acceptUntrustedCerts,
+            )
+        ) {
+            val newPath = joinPath(pathOf(destParentId), destName)
+            val isDir = runCatching { getMetadata(makeId(newPath)).isDirectory }.getOrDefault(false)
+            return@runBlocking UniversalFile(
+                name = destName, isDirectory = isDir,
+                lastModified = System.currentTimeMillis(), length = 0,
+                provider = this@FtpProvider, providerId = makeId(newPath), parentId = destParentId
+            )
+        }
         mutex.withLock {
             val c = ensureConnected()
             val oldPath = pathOf(id)
@@ -354,6 +400,21 @@ class FtpProvider(
     }
 
     override fun rename(id: String, newName: String): UniversalFile? = runBlocking(Dispatchers.IO) {
+        // Rust RNFR/RNTO first (passive mode); failure keeps commons-net below.
+        if (connection.ftpPassiveMode &&
+            RustBridge.ftpRename(
+                connection.host, rustPort(), connection.username, connection.password,
+                pathOf(id), joinPath(pathOf(id).substringBeforeLast('/').ifEmpty { "/" }, newName),
+                connection.useTls, connection.acceptUntrustedCerts,
+            )
+        ) {
+            val newPath = joinPath(pathOf(id).substringBeforeLast('/').ifEmpty { "/" }, newName)
+            return@runBlocking UniversalFile(
+                name = newName, isDirectory = false,
+                lastModified = System.currentTimeMillis(), length = 0,
+                provider = this@FtpProvider, providerId = makeId(newPath), parentId = parentId(id)
+            )
+        }
         mutex.withLock {
             val c = ensureConnected()
             val oldPath = pathOf(id)
@@ -390,7 +451,8 @@ class FtpProvider(
 
     private fun rustListChildren(id: String): List<UniversalFile>? {
         val json = RustBridge.ftpListJson(
-            connection.host, rustPort(), connection.username, connection.password, pathOf(id)
+            connection.host, rustPort(), connection.username, connection.password, pathOf(id),
+            connection.useTls, connection.acceptUntrustedCerts,
         ) ?: return null
         return try {
             val arr = org.json.JSONArray(json)

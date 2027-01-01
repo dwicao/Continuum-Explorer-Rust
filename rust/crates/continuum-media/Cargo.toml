@@ -14,3 +14,5 @@ continuum-core = { path = "../continuum-core" }
 continuum-domain = { path = "../continuum-domain" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+lofty = "0.26"
+rayon = "1"

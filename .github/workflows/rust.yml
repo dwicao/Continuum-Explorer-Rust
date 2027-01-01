@@ -41,3 +41,45 @@ jobs:
         run: cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets
       - name: Unit tests
         run: cargo test --manifest-path rust/Cargo.toml --workspace
+
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "rust -> target"
+      # Wave-0 perf baselines (criterion). Advisory until the first green
+      # run establishes numbers; unit tests above remain the hard gate.
+      - name: Criterion benches (advisory)
+        continue-on-error: true
+        run: cargo bench --manifest-path rust/Cargo.toml --workspace -- --warm-up-time 1 --measurement-time 2 --sample-size 10
+
+  coverage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "rust -> target"
+      - name: Install cargo-llvm-cov (advisory)
+        continue-on-error: true
+        run: cargo install cargo-llvm-cov --locked
+      - name: Coverage report (advisory)
+        continue-on-error: true
+        run: cargo llvm-cov --manifest-path rust/Cargo.toml --workspace --lcov --output-path lcov.info
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rust-lcov
+          path: lcov.info
+          if-no-files-found: ignore

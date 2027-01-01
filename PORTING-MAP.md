@@ -16,10 +16,23 @@ Status meanings:
 Wave-1 scope is deliberately honest: every portable unit is ported into
 Rust crates; the call sites listed as RUST-WIRED are live. Remaining
 RUST-CORE modules migrate call-site-by-call-site after on-device parity
-checks (there were no pre-existing tests in this repo). Spike-gated and
-kept in Kotlin for wave 1: SFTP engine (JSch), SMB engine (smbj), FTPS,
-HTTPS WebDAV, 7z/RAR archive reading (commons-compress), FTP server
-engine (Apache FTP Server shell).
+checks (there were no pre-existing tests in this repo).
+
+Wave 2 (maximum Rust coverage + performance) wired the batch paths and
+the remaining network engines: batch search filter + single-call
+recursive local search (query parsed once per search, not per file),
+Rust local fs mutations, ZIP/7z extraction, FTPS (rustls AUTH TLS
+upgrade in the own FTP client), HTTPS WebDAV (reqwest blocking), SFTP
+(russh/russh-sftp with JSch-parity TOFU host-key pinning), lofty batch
+audio-tag scans, and duration formatting. Sort keys are cached once per
+sort (no per-compare allocations). The engine is built with NDK r28 and
+the release `.so` is verified 16 KB-aligned in CI (Play requirement
+from Feb 2027). Still Kotlin by design: SMB (smbj — no maintained pure
+Rust SMB client; libsmbclient is C), RAR (unrar is C + licensed),
+private-key SFTP auth and FTP-server shell (Apache FTP Server), trust-all
+FTPS (commons-net), WebDAV watchdog/streaming paths (dav4jvm), Media3,
+SAF/Shizuku, and all Compose UI. Rust totals ~4,900 lines across 7
+crates; Kotlin totals ~43,500 lines across 104 files (the shell).
 
 | File | Status | Notes |
 | --- | --- | --- |
@@ -34,12 +47,12 @@ engine (Apache FTP Server shell).
 | `managers/GalleryManager.kt` | RUST-CORE | folder grouping ported (continuum-media); MediaStore queries stay Kotlin (Android APIs) |
 | `managers/GameSavesManager.kt` | RUST-CORE | enumeration/grouping/sorting logic has a Rust counterpart in continuum-fs/continuum-media/continuum-domain (host-tested); Android-facing enumeration (MediaStore/files) stays Kotlin |
 | `managers/MusicManager.kt` | RUST-CORE | enumeration/grouping/sorting logic has a Rust counterpart in continuum-fs/continuum-media/continuum-domain (host-tested); Android-facing enumeration (MediaStore/files) stays Kotlin |
-| `managers/MusicMetadataManager.kt` | RUST-CORE | grouping/sorting ported (continuum-media music); MediaMetadataRetriever extraction stays Kotlin |
+| `managers/MusicMetadataManager.kt` | RUST-WIRED (local tag scan) | continuum-media lofty batch scan for local folders (RustBridge.scanAudioTagsJson); MediaMetadataRetriever stays as per-file fallback for untagged/unsupported files and for all remote/SAF scans; grouping/sorting in continuum-media |
 | `managers/PlaylistManager.kt` | RUST-CORE | m3u/wpl parsing ported (continuum-media playlist); playback queue stays Kotlin/Media3 |
 | `managers/PopUpManager.kt` | RUST-CORE | enumeration/grouping/sorting logic has a Rust counterpart in continuum-fs/continuum-media/continuum-domain (host-tested); Android-facing enumeration (MediaStore/files) stays Kotlin |
 | `managers/RecentFilesManager.kt` | RUST-CORE | enumeration/grouping/sorting logic has a Rust counterpart in continuum-fs/continuum-media/continuum-domain (host-tested); Android-facing enumeration (MediaStore/files) stays Kotlin |
 | `managers/RustBridge.kt` | BRIDGE (new) | JNI surface + safe fallbacks + hit counter |
-| `managers/SearchManager.kt` | RUST-WIRED | continuum-domain search engine via RustBridge.searchMatches (kind: terms stay Kotlin) |
+| `managers/SearchManager.kt` | RUST-WIRED | continuum-domain via RustBridge: batch filter (parse once over lists), single-call recursive local search (continuum-fs search_local), per-file searchMatches fallback; kind: terms stay Kotlin (MimeTypeMap) |
 | `managers/SelectionManager.kt` | MUST-KOTLIN | selection state is Compose/UI state - MUST-KOTLIN (core set logic mirrored by sort/search helpers) |
 | `managers/SettingsBackupManager.kt` | RUST-CORE | settings.json document codec ported; zip streaming + prefs IO stay Kotlin |
 | `managers/SettingsManager.kt` | RUST-CORE | data model + backup JSON codec ported (continuum-domain settings_backup); SharedPreferences/Compose state + icon-alias switching stay Kotlin |
@@ -52,16 +65,16 @@ engine (Apache FTP Server shell).
 | `model/ShizukuFileInfo.kt` | RUST-CORE (data) | data shapes mirrored in continuum-domain (FileEntry/ProviderKind/LibraryItem/NetworkProtocol); Android-typed fields (Uri/DocumentFile/Dp) keep the Kotlin model |
 | `model/StorageProvider.kt` | RUST-CORE (data) | data shapes mirrored in continuum-domain (FileEntry/ProviderKind/LibraryItem/NetworkProtocol); Android-typed fields (Uri/DocumentFile/Dp) keep the Kotlin model |
 | `providers/ArchiveProvider.kt` | MUST-KOTLIN | entry-model logic ported to continuum-archive; provider identity/Uri handling stays Kotlin |
-| `providers/FtpProvider.kt` | RUST-WIRED (list/delete/mkdir) | continuum-network FTP passive plain; FTPS/active/streams stay commons-net Kotlin |
-| `providers/LocalProvider.kt` | RUST-WIRED (list) | continuum-fs list_dir via RustBridge.listDirJson; restricted/SAF/Shizuku routing + /Android injection stay Kotlin |
+| `providers/FtpProvider.kt` | RUST-WIRED (list/delete/mkdir/move/rename/copy) | continuum-network FTP passive incl. FTPS (rustls AUTH TLS + PBSZ/PROT P); active mode, trust-all FTPS and live streams stay commons-net Kotlin |
+| `providers/LocalProvider.kt` | RUST-WIRED (list + fs ops) | continuum-fs list_dir, copy/move/delete (recursive), create dir/file, rename, setLastModified via RustBridge; restricted/SAF/Shizuku routing + /Android injection stay Kotlin |
 | `providers/ProviderDataSource.kt` | MUST-KOTLIN | Media3 BaseDataSource (JVM) |
 | `providers/SafProvider.kt` | MUST-KOTLIN | SAF DocumentFile/ContentResolver are JVM-only APIs |
-| `providers/SftpProvider.kt` | MUST-KOTLIN | JSch stays Kotlin: no russh wiring in wave 1 (API churn spike deferred); config/domain data ported |
+| `providers/SftpProvider.kt` | RUST-WIRED (list/delete/mkdir/move/rename/copy) | continuum-network SFTP (russh + russh-sftp) for password auth with JSch-parity TOFU pinning (same SecurePrefs `type:base64` store); private-key auth, exists/metadata/findChild and live streams stay JSch Kotlin |
 | `providers/ShizukuProvider.kt` | MUST-KOTLIN | talks to the Shizuku AIDL user service (JVM) |
 | `providers/SmbProvider.kt` | MUST-KOTLIN | smbj stays Kotlin: no maintained Rust SMB client wired in wave 1 (spike-gated) |
 | `providers/StorageProviders.kt` | MUST-KOTLIN | provider factory wiring (Android types) |
 | `providers/UniversalFileFetcher.kt` | MUST-KOTLIN | Coil fetcher (JVM) |
-| `providers/WebDavProvider.kt` | RUST-WIRED (list/delete) | continuum-network WebDAV PROPFIND/DELETE over http; https/streams/watchdog stay dav4jvm Kotlin |
+| `providers/WebDavProvider.kt` | RUST-WIRED (list/delete/mkdir/move) | continuum-network WebDAV over plain HTTP (std) and HTTPS (reqwest + rustls, incl. acceptUntrustedCerts); live streams + timeout watchdog stay dav4jvm/OkHttp Kotlin |
 | `services/FtpServerService.kt` | MUST-KOTLIN (shell) | Android Service hosting Apache FTP Server; a Rust FTP server engine is a later spike |
 | `services/PlaybackService.kt` | MUST-KOTLIN | Media3 MediaSessionService |
 | `services/ShizukuFileService.kt` | MUST-KOTLIN | Shizuku user-service AIDL Stub runs in an app_process Java process |
@@ -80,10 +93,10 @@ engine (Apache FTP Server shell).
 | `ui/activities/MainActivity.kt` | MUST-KOTLIN | Jetpack Compose UI / Activity / AndroidX PDF / Media3 UI surface |
 | `ui/activities/NewWindowActivity.kt` | MUST-KOTLIN | Jetpack Compose UI / Activity / AndroidX PDF / Media3 UI surface |
 | `ui/activities/PdfViewerActivity.kt` | MUST-KOTLIN | Jetpack Compose UI / Activity / AndroidX PDF / Media3 UI surface |
-| `ui/activities/PopUpActivity.kt` | MUST-KOTLIN | Jetpack Compose UI / Activity / AndroidX PDF / Media3 UI surface |
+| `ui/activities/PopUpActivity.kt` | MUST-KOTLIN (duration delegated) | Compose UI surface stays Kotlin; formatDurationMs delegates to continuum-core when Rust is present |
 | `ui/activities/SettingsActivity.kt` | MUST-KOTLIN | Jetpack Compose UI / Activity / AndroidX PDF / Media3 UI surface |
 | `ui/activities/TextEditorActivity.kt` | MUST-KOTLIN | Jetpack Compose UI / Activity / AndroidX PDF / Media3 UI surface |
-| `ui/activities/VideoPlayerActivity.kt` | MUST-KOTLIN | Jetpack Compose UI / Activity / AndroidX PDF / Media3 UI surface |
+| `ui/activities/VideoPlayerActivity.kt` | MUST-KOTLIN (duration delegated) | Compose/Media3 UI surface stays Kotlin; formatTime delegates to continuum-core when Rust is present |
 | `ui/components/AnimatedFileContent.kt` | MUST-KOTLIN | Jetpack Compose UI / Activity / AndroidX PDF / Media3 UI surface |
 | `ui/components/AudioPlayerBar.kt` | MUST-KOTLIN | Jetpack Compose UI / Activity / AndroidX PDF / Media3 UI surface |
 | `ui/components/BlurUtils.kt` | MUST-KOTLIN | Jetpack Compose UI / Activity / AndroidX PDF / Media3 UI surface |
@@ -126,6 +139,6 @@ engine (Apache FTP Server shell).
 | `utils/ShizukuTranslator.kt` | RUST-CORE | pure helpers have a counterpart in continuum-core/continuum-domain (host-tested); Android-facing parts stay Kotlin |
 | `utils/ShortcutHelper.kt` | MUST-KOTLIN | launcher shortcuts (JVM) - MUST-KOTLIN |
 | `utils/UniversalFileExtensions.kt` | RUST-CORE | pure helpers have a counterpart in continuum-core/continuum-domain (host-tested); Android-facing parts stay Kotlin |
-| `utils/ZipUtils.kt` | RUST-WIRED (zip list) | continuum-archive list_entries for plain-file ZIPs; URI/7z/rar + extraction UI flows stay Kotlin |
+| `utils/ZipUtils.kt` | RUST-WIRED (zip+7z list/extract) | continuum-archive (zip crate + sevenz-rust) lists and per-entry extraction for plain files (incl. 7z stream via temp file); URI caching, encrypted-zip password flow (zip4j), RAR and progress/collision UI stay Kotlin |
 
 Total Kotlin files classified: 104.

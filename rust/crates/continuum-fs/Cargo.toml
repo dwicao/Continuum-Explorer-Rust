@@ -12,3 +12,6 @@ path = "src/lib.rs"
 [dependencies]
 continuum-core = { path = "../continuum-core" }
 continuum-domain = { path = "../continuum-domain" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

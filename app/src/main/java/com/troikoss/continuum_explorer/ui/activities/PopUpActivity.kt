@@ -1,5 +1,7 @@
 package com.troikoss.continuum_explorer.ui.activities
 
+import com.troikoss.continuum_explorer.managers.RustBridge
+
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
@@ -536,6 +538,8 @@ private fun isAudioFileName(fileName: String): Boolean {
 }
 
 private fun formatDurationMs(ms: Long): String {
+    // Rust engine formats identically (%02d:%02d / %d:%02d:%02d); null keeps Kotlin.
+    RustBridge.formatDurationMs(ms)?.let { return it }
     val totalSeconds = ms / 1000
     val seconds = totalSeconds % 60
     val minutes = (totalSeconds / 60) % 60

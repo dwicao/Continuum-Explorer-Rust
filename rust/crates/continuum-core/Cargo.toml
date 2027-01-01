@@ -8,3 +8,10 @@ description = "Shared core for Continuum Explorer Rust: typed errors, cancellati
 [lib]
 name = "continuum_core"
 path = "src/lib.rs"
+
+[dev-dependencies]
+criterion = "0.5"
+
+[[bench]]
+name = "perf"
+harness = false

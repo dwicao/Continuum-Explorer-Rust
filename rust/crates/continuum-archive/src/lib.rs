@@ -101,6 +101,68 @@ pub fn create_zip(dest_path: &str, items: &[(String, String)]) -> Result<()> {
     Ok(())
 }
 
+/// List 7z entries (wave 2): pure-Rust sevenz-rust reader, replacing the
+/// Kotlin commons-compress SevenZFile listing for plain-file archives.
+/// `mtime_ms` is 0 (the entry timestamp type is not surfaced by
+/// sevenz-rust 0.6's public fields used here); Kotlin files keep their
+/// timestamp via the fallback path when this returns no result.
+pub fn list_7z_entries(path: &str) -> Result<Vec<ZipEntryInfo>> {
+    use sevenz_rust::{Password, SevenZReader};
+    let mut reader = SevenZReader::open(path, Password::empty())
+        .map_err(|e| continuum_core::Error(format!("7z open: {e}")))?;
+    let mut out = Vec::new();
+    reader
+        .for_each_entries(|entry, _entry_reader| {
+            out.push(ZipEntryInfo {
+                name: entry.name.clone(),
+                is_dir: entry.is_directory,
+                size: entry.size as i64,
+                compressed_size: entry.compressed_size as i64,
+                mtime_ms: 0,
+            });
+            Ok(true)
+        })
+        .map_err(|e| continuum_core::Error(format!("7z list: {e}")))?;
+    Ok(out)
+}
+
+/// Extract one 7z entry to `dest_path` (streaming through the sevenz
+/// reader; parent directories are created).
+pub fn extract_7z_entry(archive_path: &str, entry_name: &str, dest_path: &str) -> Result<()> {
+    use sevenz_rust::{Password, SevenZReader};
+    let mut reader = SevenZReader::open(archive_path, Password::empty())
+        .map_err(|e| continuum_core::Error(format!("7z open: {e}")))?;
+    let mut found = false;
+    let mut io_error: Option<std::io::Error> = None;
+    reader
+        .for_each_entries(|entry, entry_reader| {
+            if entry.name == entry_name && !entry.is_directory {
+                if let Some(parent) = Path::new(dest_path).parent() {
+                    if !parent.as_os_str().is_empty() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                }
+                match File::create(dest_path) {
+                    Ok(mut out) => match io::copy(entry_reader, &mut out) {
+                        Ok(_) => found = true,
+                        Err(io) => io_error = Some(io),
+                    },
+                    Err(io) => io_error = Some(io),
+                }
+            }
+            Ok(true)
+        })
+        .map_err(|e| continuum_core::Error(format!("7z extract: {e}")))?;
+    if let Some(io) = io_error {
+        return Err(continuum_core::Error::from(io));
+    }
+    if found {
+        Ok(())
+    } else {
+        Err(continuum_core::Error(format!("7z entry missing: {entry_name}")))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -6,6 +6,7 @@
 
 pub mod music;
 pub mod playlist;
+pub mod tags;
 
 use continuum_domain::FileEntry;
 use std::collections::BTreeMap;

@@ -26,7 +26,7 @@ jobs:
           java-version: '21'
       - uses: android-actions/setup-android@v3
         with:
-          packages: 'platform-tools platforms;android-37.0 build-tools;37.0.0 ndk;26.3.11579264'
+          packages: 'platform-tools platforms;android-37.0 build-tools;37.0.0 ndk;28.2.13676358'
       - uses: gradle/actions/setup-gradle@v6
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -39,14 +39,28 @@ jobs:
         run: cargo install cargo-ndk --version 4.1.2
       # The Rust engine is built only in CI (never locally): cargo-ndk
       # cross-compiles libcontinuum_explorer.so for arm64-v8a at API 28
+      # (NDK r28: 16 KB page-size alignment by default; verified below).
       # (matching minSdk 28) into app/src/main/jniLibs/.
       - name: Build Rust engine into jniLibs (CI only)
         env:
           CARGO_NDK_PLATFORM: "28"
+          # NDK r28 aligns arm64 ELFs to 16 KB by default; pin it explicitly
+          # so the alignment gate below cannot regress on toolchain bumps.
+          RUSTFLAGS: "-C link-arg=-Wl,-z,max-page-size=16384"
         run: |
-          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/26.3.11579264"
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
           (cd rust && cargo ndk -t arm64-v8a -o "$GITHUB_WORKSPACE/app/src/main/jniLibs" build --release -p continuum-android)
           ls -lh app/src/main/jniLibs/arm64-v8a/
+      - name: Verify 16 KB alignment of Rust .so
+        run: |
+          SO=app/src/main/jniLibs/arm64-v8a/libcontinuum_explorer.so
+          fail=0
+          while read -r align; do
+            v=$(printf '%d' "$align")
+            if [ "$v" -lt 16384 ]; then echo "FAIL: LOAD align $align is below 16 KB"; fail=1; fi
+          done < <(readelf -lW "$SO" | awk '$1 == "LOAD" { print $NF }')
+          if [ "$fail" -ne 0 ]; then exit 1; fi
+          echo "OK: all LOAD segments are 16 KB-aligned"
       - name: Unit tests and debug APK
         run: |
           chmod +x gradlew

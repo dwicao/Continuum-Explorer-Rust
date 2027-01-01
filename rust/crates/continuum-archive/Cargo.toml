@@ -13,3 +13,4 @@ path = "src/lib.rs"
 continuum-core = { path = "../continuum-core" }
 serde = { version = "1", features = ["derive"] }
 zip = "2"
+sevenz-rust = "0.6"

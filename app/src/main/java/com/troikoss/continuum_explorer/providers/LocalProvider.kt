@@ -151,7 +151,11 @@ object LocalProvider : StorageProvider {
         if (isRestrictedPath(parentId) && ShizukuManager.hasPermission()) {
             return ShizukuProvider.createChild(parentId, name, isDirectory)
         }
-        if (isDirectory) f.mkdirs() else f.createNewFile()
+        // Rust fs ops first (continuum-fs); any failure keeps java.io below.
+        val rustDone = if (isDirectory) RustBridge.fsCreateDir(f.absolutePath) else RustBridge.fsCreateFile(f.absolutePath)
+        if (!rustDone) {
+            if (isDirectory) f.mkdirs() else f.createNewFile()
+        }
         return f.toUniversalFile()
     }
 
@@ -168,6 +172,7 @@ object LocalProvider : StorageProvider {
         if (isRestrictedPath(id) && ShizukuManager.hasPermission()) {
             return ShizukuProvider.delete(id)
         }
+        if (RustBridge.fsDelete(id)) return true
         return if (f.isDirectory) f.deleteRecursively() else f.delete()
     }
 
@@ -177,6 +182,8 @@ object LocalProvider : StorageProvider {
             return ShizukuProvider.rename(id, newName)
         }
         val dest = File(f.parent, newName)
+        // Rust rename first; failure keeps the renameTo path below.
+        if (RustBridge.fsRename(id, newName)) return dest.toUniversalFile()
         return if (f.renameTo(dest)) dest.toUniversalFile() else null
     }
 
@@ -186,6 +193,9 @@ object LocalProvider : StorageProvider {
         }
         val src = File(id)
         val dest = File(destParentId, destName)
+        // Rust move first (rename, else recursive copy+delete); the
+        // renameTo-only Kotlin path below stays as fallback.
+        if (RustBridge.fsMove(id, dest.absolutePath)) return dest.toUniversalFile()
         return if (src.renameTo(dest)) dest.toUniversalFile() else null
     }
 
@@ -195,6 +205,8 @@ object LocalProvider : StorageProvider {
         }
         val src = File(id)
         val dest = File(destParentId, destName)
+        // Rust recursive copy first; failure keeps copyRecursively below.
+        if (RustBridge.fsCopy(id, dest.absolutePath)) return dest.toUniversalFile()
         return try {
             if (src.isDirectory) src.copyRecursively(dest, overwrite = true)
             else src.copyTo(dest, overwrite = true)
@@ -206,11 +218,21 @@ object LocalProvider : StorageProvider {
         if (RestrictedCache.isRestrictedPath(id) && ShizukuManager.hasPermission()) {
             return ShizukuProvider.setLastModified(id, time)
         }
+        if (RustBridge.fsSetLastModified(id, time)) return true
         return File(id).setLastModified(time)
     }
 
     private fun rustListChildren(id: String): MutableList<UniversalFile>? {
         val json = RustBridge.listDirJson(id) ?: return null
+        return universalFilesFromRustJson(json)?.toMutableList()
+    }
+
+    /**
+     * Parses continuum-domain FileEntry JSON (the shape returned by the
+     * Rust list/search natives) into UniversalFiles. Null on any parse
+     * failure so callers keep their Kotlin walk.
+     */
+    fun universalFilesFromRustJson(json: String): List<UniversalFile>? {
         return try {
             val arr = org.json.JSONArray(json)
             val out = mutableListOf<UniversalFile>()

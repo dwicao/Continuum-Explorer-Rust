@@ -43,70 +43,40 @@ object SearchManager {
                 val isSubfolder = path.startsWith(if (startPath.isEmpty()) "" else "$startPath/")
                 val isExactFolder = path == startPath
                 if (isExactFolder || (searchSubfolders && isSubfolder)) {
-                    for (file in files) {
-                        if (matches(file, parsedQuery)) {
-                            results.add(file)
-                        }
-                    }
+                    results.addAll(filterBatch(files, parsedQuery))
                 }
             }
         } else if (currentNetworkProvider != null && currentNetworkId != null) {
             searchRemote(currentNetworkProvider, currentNetworkId, parsedQuery.expression, if (searchSubfolders) 2 else 0, results)
         } else if (libraryItem == LibraryItem.Music) {
             val allMusic = MusicMetadataManager.getSongs(context)
-            for (song in allMusic) {
-                if (!isActive) break
-                if (matches(song, parsedQuery)) {
-                    results.add(song)
-                }
-            }
+            results.addAll(filterBatch(allMusic, parsedQuery))
         } else if (libraryItem == LibraryItem.Gallery) {
             val allGallery = GalleryManager.getGalleryFiles(context, if (SettingsManager.isGalleryFilterEnabled.value) SettingsManager.galleryFolders.value else emptySet())
-            for (media in allGallery) {
-                if (!isActive) break
-                if (matches(media, parsedQuery)) {
-                    results.add(media)
-                }
-            }
+            results.addAll(filterBatch(allGallery, parsedQuery))
         } else if (libraryItem == LibraryItem.Videos) {
             val allVideos = VideoManager.getVideoFiles(context, if (SettingsManager.isVideoFilterEnabled.value) SettingsManager.videoFolders.value else emptySet())
-            for (media in allVideos) {
-                if (!isActive) break
-                if (matches(media, parsedQuery)) {
-                    results.add(media)
-                }
-            }
+            results.addAll(filterBatch(allVideos, parsedQuery))
         } else if (libraryItem == LibraryItem.Downloads) {
             val allDownloads = DownloadsManager.getDownloadsFiles(context)
-            for (file in allDownloads) {
-                if (!isActive) break
-                if (matches(file, parsedQuery)) {
-                    results.add(file)
-                }
-            }
+            results.addAll(filterBatch(allDownloads, parsedQuery))
         } else if (libraryItem == LibraryItem.Documents) {
             val allDocuments = DocumentsManager.getDocumentsFiles(context)
-            for (file in allDocuments) {
-                if (!isActive) break
-                if (matches(file, parsedQuery)) {
-                    results.add(file)
-                }
-            }
+            results.addAll(filterBatch(allDocuments, parsedQuery))
         } else if (libraryItem == LibraryItem.Games && appConfigs != null) {
             val allGames = GamesManager.getGames(context, appConfigs)
-            for (game in allGames) {
-                if (!isActive) break
-                if (matches(game, parsedQuery)) {
-                    results.add(game)
-                }
-                if (searchSubfolders) {
-                    // Search inside each game folder
+            val matchedGames = filterBatch(allGames, parsedQuery)
+            results.addAll(matchedGames)
+            if (searchSubfolders) {
+                // Search inside each game folder
+                for (game in allGames) {
+                    if (!isActive) break
                     if (game.providerId.startsWith("virtual://")) continue // Skip virtual entries
-                    searchDirectory(game.providerId, parsedQuery.expression, true, results)
+                    searchDirectory(game.providerId, parsedQuery.expression, true, results, parsedQuery.source)
                 }
             }
         } else if (currentPath != null) {
-            searchDirectory(currentPath.absolutePath, parsedQuery.expression, searchSubfolders, results)
+            searchDirectory(currentPath.absolutePath, parsedQuery.expression, searchSubfolders, results, parsedQuery.source)
         } else if (currentSafUri != null) {
             val docFile = DocumentFile.fromTreeUri(context, currentSafUri)
             if (docFile != null) {
@@ -133,7 +103,20 @@ object SearchManager {
         }
     }
 
-    private suspend fun searchDirectory(path: String, expr: SearchExpression, recursive: Boolean, results: MutableList<UniversalFile>) {
+    private suspend fun searchDirectory(path: String, expr: SearchExpression, recursive: Boolean, results: MutableList<UniversalFile>, source: String = "") {
+        // Rust single-call recursive search (continuum-fs search_local):
+        // walks the tree and parses the query once, returning only
+        // matches. kind: queries, restricted (Shizuku) roots, and any
+        // Rust no-result keep the Kotlin recursion below.
+        if (source.isNotEmpty() && !source.contains("kind:", ignoreCase = true) && !RestrictedCache.isRestrictedPath(path)) {
+            val json = RustBridge.searchLocalJson(path, source, recursive)
+            if (json != null) {
+                LocalProvider.universalFilesFromRustJson(json)?.let { matched ->
+                    results.addAll(matched)
+                    return
+                }
+            }
+        }
         val children = try {
             LocalProvider.listChildren(path)
         } catch (_: Exception) {
@@ -145,7 +128,7 @@ object SearchManager {
                 results.add(child)
             }
             if (recursive && child.isDirectory) {
-                searchDirectory(child.providerId, expr, recursive, results)
+                searchDirectory(child.providerId, expr, recursive, results, source)
             }
         }
     }
@@ -172,6 +155,25 @@ object SearchManager {
         }
         // Evaluate the boolean expression
         return evaluateExpression(file, query.expression)
+    }
+
+    /**
+     * Batch filter over a whole list: one Rust call (one query parse)
+     * instead of per-file matches(). Falls back to the per-file loop
+     * for kind: queries (MimeTypeMap-aware Kotlin evaluation) and on
+     * any Rust no-result.
+     */
+    private fun filterBatch(files: List<UniversalFile>, query: ParsedQuery): List<UniversalFile> {
+        if (files.isEmpty() || query.source.contains("kind:", ignoreCase = true)) {
+            return files.filter { matches(it, query) }
+        }
+        val flags = RustBridge.searchFilterBatch(
+            files.map { it.name }.toTypedArray(),
+            BooleanArray(files.size) { files[it].isDirectory },
+            files.map { it.mimeType.orEmpty() }.toTypedArray(),
+            query.source,
+        ) ?: return files.filter { matches(it, query) }
+        return files.filterIndexed { i, _ -> flags[i] }
     }
 
     private fun evaluateExpression(file: UniversalFile, expr: SearchExpression): Boolean {

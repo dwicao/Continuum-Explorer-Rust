@@ -70,19 +70,44 @@ object RustBridge {
     private external fun nativeZipList(path: String): String
     private external fun nativeZipExtract(archive: String, entry: String, dest: String): Boolean
 
-    private external fun nativeFtpList(host: String, port: Int, user: String, pass: String, path: String): String
-    private external fun nativeFtpDownload(host: String, port: Int, user: String, pass: String, remote: String, dest: String): Boolean
-    private external fun nativeFtpUpload(host: String, port: Int, user: String, pass: String, src: String, remote: String): Boolean
-    private external fun nativeFtpDelete(host: String, port: Int, user: String, pass: String, path: String): Boolean
-    private external fun nativeFtpMkdir(host: String, port: Int, user: String, pass: String, path: String): Boolean
-    private external fun nativeFtpRename(host: String, port: Int, user: String, pass: String, from: String, to: String): Boolean
+    private external fun nativeFtpList(host: String, port: Int, user: String, pass: String, path: String, useTls: Boolean, acceptUntrusted: Boolean): String
+    private external fun nativeFtpDownload(host: String, port: Int, user: String, pass: String, remote: String, dest: String, useTls: Boolean, acceptUntrusted: Boolean): Boolean
+    private external fun nativeFtpUpload(host: String, port: Int, user: String, pass: String, src: String, remote: String, useTls: Boolean, acceptUntrusted: Boolean): Boolean
+    private external fun nativeFtpDelete(host: String, port: Int, user: String, pass: String, path: String, useTls: Boolean, acceptUntrusted: Boolean): Boolean
+    private external fun nativeFtpMkdir(host: String, port: Int, user: String, pass: String, path: String, useTls: Boolean, acceptUntrusted: Boolean): Boolean
+    private external fun nativeFtpRename(host: String, port: Int, user: String, pass: String, from: String, to: String, useTls: Boolean, acceptUntrusted: Boolean): Boolean
 
-    private external fun nativeWebDavList(baseUrl: String, path: String, user: String, pass: String): String
-    private external fun nativeWebDavDownload(baseUrl: String, path: String, user: String, pass: String, dest: String): Boolean
-    private external fun nativeWebDavUpload(baseUrl: String, path: String, user: String, pass: String, src: String): Boolean
-    private external fun nativeWebDavDelete(baseUrl: String, path: String, user: String, pass: String): Boolean
-    private external fun nativeWebDavMkdir(baseUrl: String, path: String, user: String, pass: String): Boolean
-    private external fun nativeWebDavMove(baseUrl: String, from: String, to: String, user: String, pass: String): Boolean
+    private external fun nativeWebDavList(baseUrl: String, path: String, user: String, pass: String, acceptUntrusted: Boolean): String
+    private external fun nativeWebDavDownload(baseUrl: String, path: String, user: String, pass: String, dest: String, acceptUntrusted: Boolean): Boolean
+    private external fun nativeWebDavUpload(baseUrl: String, path: String, user: String, pass: String, src: String, acceptUntrusted: Boolean): Boolean
+    private external fun nativeWebDavDelete(baseUrl: String, path: String, user: String, pass: String, acceptUntrusted: Boolean): Boolean
+    private external fun nativeWebDavMkdir(baseUrl: String, path: String, user: String, pass: String, acceptUntrusted: Boolean): Boolean
+    private external fun nativeWebDavMove(baseUrl: String, from: String, to: String, user: String, pass: String, acceptUntrusted: Boolean): Boolean
+
+    private external fun nativeSearchFilterBatch(names: Array<String>, isDirs: BooleanArray, mimes: Array<String>, query: String): BooleanArray
+    private external fun nativeSearchLocal(root: String, query: String, recursive: Boolean): String
+
+    private external fun nativeFsCopy(src: String, dest: String): Boolean
+    private external fun nativeFsMove(src: String, dest: String): Boolean
+    private external fun nativeFsDelete(path: String): Boolean
+    private external fun nativeFsCreateDir(path: String): Boolean
+    private external fun nativeFsCreateFile(path: String): Boolean
+    private external fun nativeFsRename(path: String, newName: String): Boolean
+    private external fun nativeFsSetLastModified(path: String, ms: Long): Boolean
+
+    private external fun nativeSevenZipList(path: String): String
+    private external fun nativeSevenZipExtract(archive: String, entry: String, dest: String): Boolean
+
+    private external fun nativeFormatDurationMs(ms: Long): String
+    private external fun nativeScanAudioTags(paths: Array<String>): String
+
+    private external fun nativeSftpProbe(host: String, port: Int, user: String, pass: String): String
+    private external fun nativeSftpList(host: String, port: Int, user: String, pass: String, path: String, expectedPin: String): String
+    private external fun nativeSftpDownload(host: String, port: Int, user: String, pass: String, remote: String, dest: String, expectedPin: String): String
+    private external fun nativeSftpUpload(host: String, port: Int, user: String, pass: String, src: String, remote: String, expectedPin: String): String
+    private external fun nativeSftpRemove(host: String, port: Int, user: String, pass: String, path: String, isDir: Boolean, expectedPin: String): String
+    private external fun nativeSftpMkdir(host: String, port: Int, user: String, pass: String, path: String, expectedPin: String): String
+    private external fun nativeSftpRename(host: String, port: Int, user: String, pass: String, from: String, to: String, expectedPin: String): String
 
     // --- safe wrappers: null / -1 / false means "use the Kotlin path" ---
 
@@ -174,123 +199,338 @@ object RustBridge {
         }
     }
 
-    fun ftpListJson(host: String, port: Int, user: String, pass: String, path: String): String? {
+    fun ftpListJson(host: String, port: Int, user: String, pass: String, path: String, useTls: Boolean = false, acceptUntrusted: Boolean = false): String? {
         if (!available) return null
         return try {
             hit()
-            nativeFtpList(host, port, user, pass, path).takeIf { it.isNotEmpty() }
+            nativeFtpList(host, port, user, pass, path, useTls, acceptUntrusted).takeIf { it.isNotEmpty() }
         } catch (t: Throwable) {
             null
         }
     }
 
-    fun ftpDownload(host: String, port: Int, user: String, pass: String, remote: String, dest: String): Boolean {
+    fun ftpDownload(host: String, port: Int, user: String, pass: String, remote: String, dest: String, useTls: Boolean = false, acceptUntrusted: Boolean = false): Boolean {
         if (!available) return false
         return try {
             hit()
-            nativeFtpDownload(host, port, user, pass, remote, dest)
+            nativeFtpDownload(host, port, user, pass, remote, dest, useTls, acceptUntrusted)
         } catch (t: Throwable) {
             false
         }
     }
 
-    fun ftpUpload(host: String, port: Int, user: String, pass: String, src: String, remote: String): Boolean {
+    fun ftpUpload(host: String, port: Int, user: String, pass: String, src: String, remote: String, useTls: Boolean = false, acceptUntrusted: Boolean = false): Boolean {
         if (!available) return false
         return try {
             hit()
-            nativeFtpUpload(host, port, user, pass, src, remote)
+            nativeFtpUpload(host, port, user, pass, src, remote, useTls, acceptUntrusted)
         } catch (t: Throwable) {
             false
         }
     }
 
-    fun ftpDelete(host: String, port: Int, user: String, pass: String, path: String): Boolean {
+    fun ftpDelete(host: String, port: Int, user: String, pass: String, path: String, useTls: Boolean = false, acceptUntrusted: Boolean = false): Boolean {
         if (!available) return false
         return try {
             hit()
-            nativeFtpDelete(host, port, user, pass, path)
+            nativeFtpDelete(host, port, user, pass, path, useTls, acceptUntrusted)
         } catch (t: Throwable) {
             false
         }
     }
 
-    fun ftpMkdir(host: String, port: Int, user: String, pass: String, path: String): Boolean {
+    fun ftpMkdir(host: String, port: Int, user: String, pass: String, path: String, useTls: Boolean = false, acceptUntrusted: Boolean = false): Boolean {
         if (!available) return false
         return try {
             hit()
-            nativeFtpMkdir(host, port, user, pass, path)
+            nativeFtpMkdir(host, port, user, pass, path, useTls, acceptUntrusted)
         } catch (t: Throwable) {
             false
         }
     }
 
-    fun ftpRename(host: String, port: Int, user: String, pass: String, from: String, to: String): Boolean {
+    fun ftpRename(host: String, port: Int, user: String, pass: String, from: String, to: String, useTls: Boolean = false, acceptUntrusted: Boolean = false): Boolean {
         if (!available) return false
         return try {
             hit()
-            nativeFtpRename(host, port, user, pass, from, to)
+            nativeFtpRename(host, port, user, pass, from, to, useTls, acceptUntrusted)
         } catch (t: Throwable) {
             false
         }
     }
 
-    fun webDavListJson(baseUrl: String, path: String, user: String, pass: String): String? {
+    fun webDavListJson(baseUrl: String, path: String, user: String, pass: String, acceptUntrusted: Boolean = false): String? {
         if (!available) return null
         return try {
             hit()
-            nativeWebDavList(baseUrl, path, user, pass).takeIf { it.isNotEmpty() }
+            nativeWebDavList(baseUrl, path, user, pass, acceptUntrusted).takeIf { it.isNotEmpty() }
         } catch (t: Throwable) {
             null
         }
     }
 
-    fun webDavDownload(baseUrl: String, path: String, user: String, pass: String, dest: String): Boolean {
+    fun webDavDownload(baseUrl: String, path: String, user: String, pass: String, dest: String, acceptUntrusted: Boolean = false): Boolean {
         if (!available) return false
         return try {
             hit()
-            nativeWebDavDownload(baseUrl, path, user, pass, dest)
+            nativeWebDavDownload(baseUrl, path, user, pass, dest, acceptUntrusted)
         } catch (t: Throwable) {
             false
         }
     }
 
-    fun webDavUpload(baseUrl: String, path: String, user: String, pass: String, src: String): Boolean {
+    fun webDavUpload(baseUrl: String, path: String, user: String, pass: String, src: String, acceptUntrusted: Boolean = false): Boolean {
         if (!available) return false
         return try {
             hit()
-            nativeWebDavUpload(baseUrl, path, user, pass, src)
+            nativeWebDavUpload(baseUrl, path, user, pass, src, acceptUntrusted)
         } catch (t: Throwable) {
             false
         }
     }
 
-    fun webDavDelete(baseUrl: String, path: String, user: String, pass: String): Boolean {
+    fun webDavDelete(baseUrl: String, path: String, user: String, pass: String, acceptUntrusted: Boolean = false): Boolean {
         if (!available) return false
         return try {
             hit()
-            nativeWebDavDelete(baseUrl, path, user, pass)
+            nativeWebDavDelete(baseUrl, path, user, pass, acceptUntrusted)
         } catch (t: Throwable) {
             false
         }
     }
 
-    fun webDavMkdir(baseUrl: String, path: String, user: String, pass: String): Boolean {
+    fun webDavMkdir(baseUrl: String, path: String, user: String, pass: String, acceptUntrusted: Boolean = false): Boolean {
         if (!available) return false
         return try {
             hit()
-            nativeWebDavMkdir(baseUrl, path, user, pass)
+            nativeWebDavMkdir(baseUrl, path, user, pass, acceptUntrusted)
         } catch (t: Throwable) {
             false
         }
     }
 
-    fun webDavMove(baseUrl: String, from: String, to: String, user: String, pass: String): Boolean {
+    fun webDavMove(baseUrl: String, from: String, to: String, user: String, pass: String, acceptUntrusted: Boolean = false): Boolean {
         if (!available) return false
         return try {
             hit()
-            nativeWebDavMove(baseUrl, from, to, user, pass)
+            nativeWebDavMove(baseUrl, from, to, user, pass, acceptUntrusted)
         } catch (t: Throwable) {
             false
+        }
+    }
+
+    // --- wave 2: batch search, recursive search, fs ops, 7z, tags, SFTP ---
+
+    /** Per-entry match flags for [query] (one Rust parse), or null to use the Kotlin loop. */
+    fun searchFilterBatch(
+        names: Array<String>,
+        isDirs: BooleanArray,
+        mimes: Array<String>,
+        query: String,
+    ): BooleanArray? {
+        if (!available) return null
+        return try {
+            hit()
+            nativeSearchFilterBatch(names, isDirs, mimes, query).takeIf { it.size == names.size }
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
+    /** Single-call recursive local search JSON (matches only), or null to walk in Kotlin. */
+    fun searchLocalJson(root: String, query: String, recursive: Boolean): String? {
+        if (!available) return null
+        return try {
+            hit()
+            nativeSearchLocal(root, query, recursive).takeIf { it.isNotEmpty() }
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
+    fun fsCopy(src: String, dest: String): Boolean {
+        if (!available) return false
+        return try {
+            hit()
+            nativeFsCopy(src, dest)
+        } catch (t: Throwable) {
+            false
+        }
+    }
+
+    fun fsMove(src: String, dest: String): Boolean {
+        if (!available) return false
+        return try {
+            hit()
+            nativeFsMove(src, dest)
+        } catch (t: Throwable) {
+            false
+        }
+    }
+
+    fun fsDelete(path: String): Boolean {
+        if (!available) return false
+        return try {
+            hit()
+            nativeFsDelete(path)
+        } catch (t: Throwable) {
+            false
+        }
+    }
+
+    fun fsCreateDir(path: String): Boolean {
+        if (!available) return false
+        return try {
+            hit()
+            nativeFsCreateDir(path)
+        } catch (t: Throwable) {
+            false
+        }
+    }
+
+    fun fsCreateFile(path: String): Boolean {
+        if (!available) return false
+        return try {
+            hit()
+            nativeFsCreateFile(path)
+        } catch (t: Throwable) {
+            false
+        }
+    }
+
+    fun fsRename(path: String, newName: String): Boolean {
+        if (!available) return false
+        return try {
+            hit()
+            nativeFsRename(path, newName)
+        } catch (t: Throwable) {
+            false
+        }
+    }
+
+    fun fsSetLastModified(path: String, ms: Long): Boolean {
+        if (!available) return false
+        return try {
+            hit()
+            nativeFsSetLastModified(path, ms)
+        } catch (t: Throwable) {
+            false
+        }
+    }
+
+    fun sevenZipListJson(path: String): String? {
+        if (!available) return null
+        return try {
+            hit()
+            nativeSevenZipList(path).takeIf { it.isNotEmpty() }
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
+    fun sevenZipExtract(archive: String, entry: String, dest: String): Boolean {
+        if (!available) return false
+        return try {
+            hit()
+            nativeSevenZipExtract(archive, entry, dest)
+        } catch (t: Throwable) {
+            false
+        }
+    }
+
+    /** Kotlin-exact `%02d:%02d` / `%d:%02d:%02d` formatting, or null to format in Kotlin. */
+    fun formatDurationMs(ms: Long): String? {
+        if (!available) return null
+        return try {
+            hit()
+            nativeFormatDurationMs(ms).takeIf { it.isNotEmpty() }
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
+    /** Batch lofty tag scan JSON (array aligned with [paths], null = parse failed), or null. */
+    fun scanAudioTagsJson(paths: Array<String>): String? {
+        if (!available) return null
+        return try {
+            hit()
+            nativeScanAudioTags(paths).takeIf { it.isNotEmpty() }
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
+    // --- SFTP (russh). Header JSON on success ("pin"/"fingerprint",
+    // list adds "entries"); null = no result, Kotlin/JSch takes over.
+    // Password auth only: private-key connections never reach here. ---
+
+    fun sftpProbeJson(host: String, port: Int, user: String, pass: String): String? {
+        if (!available) return null
+        return try {
+            hit()
+            nativeSftpProbe(host, port, user, pass).takeIf { it.isNotEmpty() }
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
+    fun sftpListJson(host: String, port: Int, user: String, pass: String, path: String, expectedPin: String): String? {
+        if (!available) return null
+        return try {
+            hit()
+            nativeSftpList(host, port, user, pass, path, expectedPin).takeIf { it.isNotEmpty() }
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
+    fun sftpDownloadJson(host: String, port: Int, user: String, pass: String, remote: String, dest: String, expectedPin: String): String? {
+        if (!available) return null
+        return try {
+            hit()
+            nativeSftpDownload(host, port, user, pass, remote, dest, expectedPin).takeIf { it.isNotEmpty() }
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
+    fun sftpUploadJson(host: String, port: Int, user: String, pass: String, src: String, remote: String, expectedPin: String): String? {
+        if (!available) return null
+        return try {
+            hit()
+            nativeSftpUpload(host, port, user, pass, src, remote, expectedPin).takeIf { it.isNotEmpty() }
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
+    fun sftpRemoveJson(host: String, port: Int, user: String, pass: String, path: String, isDir: Boolean, expectedPin: String): String? {
+        if (!available) return null
+        return try {
+            hit()
+            nativeSftpRemove(host, port, user, pass, path, isDir, expectedPin).takeIf { it.isNotEmpty() }
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
+    fun sftpMkdirJson(host: String, port: Int, user: String, pass: String, path: String, expectedPin: String): String? {
+        if (!available) return null
+        return try {
+            hit()
+            nativeSftpMkdir(host, port, user, pass, path, expectedPin).takeIf { it.isNotEmpty() }
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
+    fun sftpRenameJson(host: String, port: Int, user: String, pass: String, from: String, to: String, expectedPin: String): String? {
+        if (!available) return null
+        return try {
+            hit()
+            nativeSftpRename(host, port, user, pass, from, to, expectedPin).takeIf { it.isNotEmpty() }
+        } catch (t: Throwable) {
+            null
         }
     }
 }

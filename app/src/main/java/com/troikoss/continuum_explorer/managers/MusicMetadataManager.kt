@@ -419,12 +419,22 @@ object MusicMetadataManager {
         if (audioFiles.isNotEmpty()) {
             val albumsInFolder = mutableMapOf<String, MutableList<File>>()
 
+            // Rust lofty batch scan first (one call for the whole folder):
+            // files whose tags lofty could not read (null entry, or no
+            // title/artist/album at all) keep the retriever path below.
+            val rustTags = scanRustTags(audioFiles.map { it.absolutePath })
+
             audioFiles.forEach { file ->
-                try {
-                    retriever.setDataSource(file.absolutePath)
-                    extractMetadataAndAddSong(file.name, file.absolutePath, ProviderKind.LOCAL.name, null, songList, retriever, albumsInFolder, folder.name)
-                } catch (e: Exception) {
-                    addFallbackSong(file.name, file.absolutePath, ProviderKind.LOCAL.name, null, songList, albumsInFolder, folder.name)
+                val tags = rustTags[file.absolutePath]
+                if (tags != null && (tags.title != null || tags.artist != null || tags.album != null)) {
+                    addSongFromRustTags(file.name, file.absolutePath, songList, albumsInFolder, folder.name, tags)
+                } else {
+                    try {
+                        retriever.setDataSource(file.absolutePath)
+                        extractMetadataAndAddSong(file.name, file.absolutePath, ProviderKind.LOCAL.name, null, songList, retriever, albumsInFolder, folder.name)
+                    } catch (e: Exception) {
+                        addFallbackSong(file.name, file.absolutePath, ProviderKind.LOCAL.name, null, songList, albumsInFolder, folder.name)
+                    }
                 }
             }
 
@@ -515,6 +525,61 @@ object MusicMetadataManager {
         children.filter { it.isDirectory }.forEach {
             scanRemoteFolder(context, provider, it.providerId, kindName, connectionId, albumList, songList, retriever, coversFolder)
         }
+    }
+
+    private data class RustTags(
+        val title: String?,
+        val artist: String?,
+        val album: String?,
+        val durationMs: Long,
+        val trackNumber: Int?,
+        val published: String?,
+    )
+
+    private fun scanRustTags(paths: List<String>): Map<String, RustTags> {
+        val json = RustBridge.scanAudioTagsJson(paths.toTypedArray()) ?: return emptyMap()
+        return try {
+            val arr = JSONArray(json)
+            val out = HashMap<String, RustTags>()
+            for (i in 0 until arr.length()) {
+                if (arr.isNull(i)) continue
+                val o = arr.getJSONObject(i)
+                fun optStr(key: String): String? =
+                    if (o.isNull(key)) null else o.optString(key).takeIf { it.isNotEmpty() }
+                out[paths[i]] = RustTags(
+                    title = optStr("title"),
+                    artist = optStr("artist"),
+                    album = optStr("album"),
+                    durationMs = o.optLong("duration_ms"),
+                    trackNumber = if (o.isNull("track_number")) null else o.optInt("track_number"),
+                    published = optStr("published"),
+                )
+            }
+            out
+        } catch (_: Exception) {
+            emptyMap()
+        }
+    }
+
+    private fun addSongFromRustTags(
+        fileName: String, filePath: String,
+        songList: MutableList<MusicSongMetadata>,
+        albumsInFolder: MutableMap<String, MutableList<File>>,
+        defaultAlbum: String, tags: RustTags
+    ) {
+        val title = tags.title ?: fileName.substringBeforeLast('.')
+        val album = tags.album ?: defaultAlbum
+        val f = File(filePath)
+        val fSize = if (f.exists()) f.length() else 0L
+        val fMod = if (f.exists()) f.lastModified() else System.currentTimeMillis()
+
+        songList.add(MusicSongMetadata(
+            title = title, artist = tags.artist, album = album, filePath = filePath,
+            duration = tags.durationMs, trackNumber = tags.trackNumber, lastSync = System.currentTimeMillis(),
+            providerKind = ProviderKind.LOCAL.name, connectionId = null, fileSize = fSize, fileLastModified = fMod,
+            published = tags.published
+        ))
+        albumsInFolder.getOrPut(album) { mutableListOf() }.add(File(filePath))
     }
 
     private fun extractMetadataAndAddSong(

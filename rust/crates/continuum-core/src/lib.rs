@@ -125,6 +125,22 @@ pub fn format_size_iec(bytes: i64) -> String {
     }
 }
 
+/// Duration formatting ported from the duplicated Kotlin helpers
+/// (`PopUpActivity.formatDurationMs`, `VideoPlayerActivity.formatTime`,
+/// `AudioPlayerBar.formatTime`): `m:ss` under an hour, `h:mm:ss` above.
+/// Negative values clamp to 0.
+pub fn format_duration_ms(ms: i64) -> String {
+    let total_secs = (ms.max(0) / 1000) as u64;
+    let secs = total_secs % 60;
+    let total_mins = total_secs / 60;
+    // Matches the Kotlin "%02d:%02d" / "%d:%02d:%02d" formats exactly.
+    if total_mins < 60 {
+        format!("{total_mins:02}:{secs:02}")
+    } else {
+        format!("{}:{:02}:{secs:02}", total_mins / 60, total_mins % 60)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -144,6 +160,14 @@ mod tests {
         assert!(is_external_storage_path("/mnt/media_rw/ABCD/file"));
         assert!(!is_external_storage_path("/storage/emulated/0/DCIM"));
         assert!(!is_external_storage_path("/data/media/0/DCIM"));
+    }
+
+    #[test]
+    fn duration_formatting() {
+        assert_eq!(format_duration_ms(0), "00:00");
+        assert_eq!(format_duration_ms(61_000), "01:01");
+        assert_eq!(format_duration_ms(3_661_000), "1:01:01");
+        assert_eq!(format_duration_ms(-5), "00:00");
     }
 
     #[test]

@@ -9,6 +9,7 @@ import com.jcraft.jsch.JSchException
 import com.jcraft.jsch.SftpATTRS
 import com.jcraft.jsch.SftpException
 import com.jcraft.jsch.Session
+import com.troikoss.continuum_explorer.managers.RustBridge
 import com.troikoss.continuum_explorer.model.FileMetadata
 import com.troikoss.continuum_explorer.model.NetworkConnection
 import com.troikoss.continuum_explorer.model.ProviderCapabilities
@@ -71,6 +72,87 @@ class SftpProvider(
             .getOrElse { hostKeyBase64.toByteArray(Charsets.UTF_8) }
         val digest = MessageDigest.getInstance("SHA-256").digest(decoded)
         return Base64.getEncoder().withoutPadding().encodeToString(digest)
+    }
+
+    // --- Rust engine (russh) helpers. Password-auth connections only:
+    // private-key connections stay on JSch. Host-key pinning mirrors the
+    // JSch flow exactly: silent TOFU persist of "type:base64" on first
+    // contact, AUTH error on mismatch (see verifyAndPersistHostKey). ---
+
+    private fun rustEnabled(): Boolean =
+        RustBridge.available &&
+            connection.sftpPrivateKey.isBlank() &&
+            connection.sftpPrivateKeyUri.isBlank() &&
+            connection.password.isNotEmpty()
+
+    private fun rustPort(): Int =
+        if (connection.port == 0) connection.protocol.defaultPort else connection.port
+
+    private fun storedPin(): String =
+        SecurePrefs.get(appContext).getString(trustKey(), null).orEmpty()
+
+    /**
+     * Applies a Rust header JSON ({"pin":..., "fingerprint":...}) to the
+     * same SecurePrefs pin store JSch uses. Returns false when the header
+     * is absent/unparsable (caller falls back to JSch); throws AUTH on a
+     * pin mismatch, matching verifyAndPersistHostKey.
+     */
+    private fun persistPinFromHeader(headerJson: String?): Boolean {
+        if (headerJson == null) return false
+        return try {
+            val o = org.json.JSONObject(headerJson)
+            val pin = o.optString("pin")
+            if (pin.isEmpty()) return false
+            val prefs = SecurePrefs.get(appContext)
+            val key = trustKey()
+            val existing = prefs.getString(key, null)
+            if (existing == null) {
+                prefs.edit().putString(key, pin).apply()
+            } else if (existing != pin) {
+                throw NetworkProviderException(
+                    "SFTP host key mismatch for ${connection.host}. New fingerprint: ${o.optString("fingerprint")}",
+                    NetworkProviderException.Kind.AUTH,
+                )
+            }
+            true
+        } catch (e: NetworkProviderException) {
+            throw e
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun rustListChildren(id: String): List<UniversalFile>? {
+        val json = RustBridge.sftpListJson(
+            connection.host, rustPort(), connection.username, connection.password,
+            pathOf(id), storedPin(),
+        ) ?: return null
+        return try {
+            val header = org.json.JSONObject(json)
+            if (!persistPinFromHeader(header.toString())) return null
+            val entries = header.optJSONArray("entries") ?: return null
+            val out = mutableListOf<UniversalFile>()
+            for (i in 0 until entries.length()) {
+                val o = entries.getJSONObject(i)
+                val name = o.optString("name")
+                out.add(
+                    UniversalFile(
+                        name = name,
+                        isDirectory = o.optBoolean("is_dir"),
+                        lastModified = o.optLong("mtime_ms"),
+                        length = o.optLong("size"),
+                        provider = this@SftpProvider,
+                        providerId = makeId(joinPath(pathOf(id), name)),
+                        parentId = id,
+                    )
+                )
+            }
+            out
+        } catch (e: NetworkProviderException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun verifyAndPersistHostKey(s: Session) {
@@ -231,6 +313,11 @@ class SftpProvider(
     }
 
     override suspend fun listChildren(id: String): List<UniversalFile> = withContext(Dispatchers.IO) {
+        // Rust SFTP engine first (russh; password auth, JSch-parity TOFU
+        // pinning). Key auth / any Rust failure keeps the JSch path below.
+        if (rustEnabled()) {
+            rustListChildren(id)?.let { return@withContext it }
+        }
         mutex.withLock {
             try {
                 val path = pathOf(id)
@@ -301,6 +388,25 @@ class SftpProvider(
     override fun getShareableUri(id: String): Uri? = null
 
     override fun createChild(parentId: String, name: String, isDirectory: Boolean): UniversalFile = runBlocking(Dispatchers.IO) {
+        // Rust mkdir first for directories (password auth); files and any
+        // Rust failure keep the JSch path inside the lock below.
+        if (isDirectory && rustEnabled() && persistPinFromHeader(
+                RustBridge.sftpMkdirJson(
+                    connection.host, rustPort(), connection.username, connection.password,
+                    joinPath(pathOf(parentId), name), storedPin(),
+                )
+            )
+        ) {
+            return@runBlocking UniversalFile(
+                name = name,
+                isDirectory = true,
+                lastModified = System.currentTimeMillis(),
+                length = 0,
+                provider = this@SftpProvider,
+                providerId = makeId(joinPath(pathOf(parentId), name)),
+                parentId = parentId,
+            )
+        }
         mutex.withLock {
             val path = joinPath(pathOf(parentId), name)
             withSftpConnection { c ->
@@ -354,6 +460,41 @@ class SftpProvider(
         if (source.provider !== this) {
             return super.copyFrom(source, destParentId, destName, onProgress)
         }
+        // Rust download+upload via a temp file first (streaming; no
+        // whole-file buffer). Any Rust failure keeps the JSch path below.
+        if (rustEnabled()) {
+            val srcPath = pathOf(source.providerId)
+            val dstPath = joinPath(pathOf(destParentId), destName)
+            val tmp = java.io.File.createTempFile("sftp-copy-", ".tmp", appContext.cacheDir)
+            try {
+                val pin = storedPin()
+                val h1 = withContext(Dispatchers.IO) {
+                    RustBridge.sftpDownloadJson(
+                        connection.host, rustPort(), connection.username, connection.password,
+                        srcPath, tmp.absolutePath, pin,
+                    )
+                }
+                if (persistPinFromHeader(h1)) {
+                    val h2 = withContext(Dispatchers.IO) {
+                        RustBridge.sftpUploadJson(
+                            connection.host, rustPort(), connection.username, connection.password,
+                            tmp.absolutePath, dstPath, pin,
+                        )
+                    }
+                    if (persistPinFromHeader(h2)) {
+                        val len = tmp.length()
+                        onProgress(len)
+                        return UniversalFile(
+                            name = destName, isDirectory = false,
+                            lastModified = System.currentTimeMillis(), length = len,
+                            provider = this, providerId = makeId(dstPath), parentId = destParentId,
+                        )
+                    }
+                }
+            } finally {
+                tmp.delete()
+            }
+        }
         val bytes = withContext(Dispatchers.IO) {
             mutex.withLock {
                 withSftpConnection { c -> c.get(pathOf(source.providerId)).use { it.readBytes() } }
@@ -378,6 +519,22 @@ class SftpProvider(
     }
 
     override fun delete(id: String): Boolean = runBlocking(Dispatchers.IO) {
+        // Rust remove first (file, then directory — same order as the
+        // JSch rm/rmdir fallback below). Password auth only.
+        if (rustEnabled()) {
+            val path = pathOf(id)
+            val pin = storedPin()
+            val asFile = RustBridge.sftpRemoveJson(
+                connection.host, rustPort(), connection.username, connection.password,
+                path, false, pin,
+            )
+            if (persistPinFromHeader(asFile)) return@runBlocking true
+            val asDir = RustBridge.sftpRemoveJson(
+                connection.host, rustPort(), connection.username, connection.password,
+                path, true, pin,
+            )
+            if (persistPinFromHeader(asDir)) return@runBlocking true
+        }
         mutex.withLock {
             val path = pathOf(id)
             withSftpConnection { c ->
@@ -393,6 +550,27 @@ class SftpProvider(
     }
 
     override fun move(id: String, destParentId: String, destName: String): UniversalFile? = runBlocking(Dispatchers.IO) {
+        // Rust rename first (password auth); failure keeps JSch below.
+        if (rustEnabled()) {
+            val oldPath = pathOf(id)
+            val newPath = joinPath(pathOf(destParentId), destName)
+            val header = RustBridge.sftpRenameJson(
+                connection.host, rustPort(), connection.username, connection.password,
+                oldPath, newPath, storedPin(),
+            )
+            if (persistPinFromHeader(header)) {
+                val wasDir = runCatching { getMetadata(makeId(newPath)).isDirectory }.getOrDefault(false)
+                return@runBlocking UniversalFile(
+                    name = destName,
+                    isDirectory = wasDir,
+                    lastModified = System.currentTimeMillis(),
+                    length = 0,
+                    provider = this@SftpProvider,
+                    providerId = makeId(newPath),
+                    parentId = destParentId,
+                )
+            }
+        }
         mutex.withLock {
             val oldPath = pathOf(id)
             val newPath = joinPath(pathOf(destParentId), destName)
@@ -413,6 +591,27 @@ class SftpProvider(
     }
 
     override fun rename(id: String, newName: String): UniversalFile? = runBlocking(Dispatchers.IO) {
+        // Rust rename first (password auth); failure keeps JSch below.
+        if (rustEnabled()) {
+            val oldPath = pathOf(id)
+            val newPath = joinPath(oldPath.substringBeforeLast('/').ifEmpty { "/" }, newName)
+            val header = RustBridge.sftpRenameJson(
+                connection.host, rustPort(), connection.username, connection.password,
+                oldPath, newPath, storedPin(),
+            )
+            if (persistPinFromHeader(header)) {
+                val wasDir = runCatching { getMetadata(makeId(newPath)).isDirectory }.getOrDefault(false)
+                return@runBlocking UniversalFile(
+                    name = newName,
+                    isDirectory = wasDir,
+                    lastModified = System.currentTimeMillis(),
+                    length = 0,
+                    provider = this@SftpProvider,
+                    providerId = makeId(newPath),
+                    parentId = parentId(id),
+                )
+            }
+        }
         mutex.withLock {
             val oldPath = pathOf(id)
             val newPath = joinPath(oldPath.substringBeforeLast('/').ifEmpty { "/" }, newName)

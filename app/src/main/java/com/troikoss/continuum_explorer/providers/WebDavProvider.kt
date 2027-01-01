@@ -183,12 +183,10 @@ class WebDavProvider(
     }
 
     override suspend fun listChildren(id: String): List<UniversalFile> = withContext(Dispatchers.IO) {
-        // Rust WebDAV engine first for plain-HTTP endpoints
-        // (continuum-network PROPFIND); HTTPS / trust-all / any Rust
-        // failure keeps the dav4jvm path below.
-        if (baseUrl.scheme == "http" && !connection.acceptUntrustedCerts) {
-            rustListChildren(id)?.let { return@withContext it }
-        }
+        // Rust WebDAV engine first (continuum-network: std HTTP client,
+        // reqwest+rustls for HTTPS incl. trust-all). Any Rust failure
+        // keeps the dav4jvm + watchdog path below.
+        rustListChildren(id)?.let { return@withContext it }
         val out = mutableListOf<UniversalFile>()
         try {
             // DavCollection doesn't expose the Call, so we might need a different approach or wrap the whole thing
@@ -275,6 +273,20 @@ class WebDavProvider(
     override fun getShareableUri(id: String): Uri? = null
 
     override fun createChild(parentId: String, name: String, isDirectory: Boolean): UniversalFile = runBlocking(Dispatchers.IO) {
+        // Rust MKCOL first for directories; failure keeps dav4jvm below.
+        if (isDirectory && RustBridge.webDavMkdir(
+                baseUrl.toString(), pathOf(parentId).trimEnd('/') + "/$name",
+                connection.username, connection.password, connection.acceptUntrustedCerts,
+            )
+        ) {
+            return@runBlocking UniversalFile(
+                name = name, isDirectory = true,
+                lastModified = System.currentTimeMillis(), length = 0,
+                provider = this@WebDavProvider,
+                providerId = makeId(pathOf(parentId).trimEnd('/') + "/$name/"),
+                parentId = parentId
+            )
+        }
         val url = urlOf(makeId(pathOf(parentId).trimEnd('/') + "/$name" + if (isDirectory) "/" else ""))
         while (true) {
             try {
@@ -335,9 +347,11 @@ class WebDavProvider(
     }
 
     override fun delete(id: String): Boolean = runBlocking(Dispatchers.IO) {
-        // Rust DELETE for plain-HTTP endpoints; failure keeps dav4jvm below.
-        if (baseUrl.scheme == "http" && !connection.acceptUntrustedCerts &&
-            RustBridge.webDavDelete(baseUrl.toString(), pathOf(id), connection.username, connection.password)
+        // Rust DELETE first; failure keeps dav4jvm below.
+        if (RustBridge.webDavDelete(
+                baseUrl.toString(), pathOf(id), connection.username, connection.password,
+                connection.acceptUntrustedCerts,
+            )
         ) {
             return@runBlocking true
         }
@@ -363,6 +377,18 @@ class WebDavProvider(
             val isDir = id.endsWith("/")
             val newPath = "${pathOf(destParentId).trimEnd('/')}/$destName${if (isDir) "/" else ""}"
             val destUrl = urlOf(makeId(newPath))
+            // Rust MOVE first; failure keeps dav4jvm + watchdog below.
+            if (RustBridge.webDavMove(
+                    baseUrl.toString(), pathOf(id), newPath,
+                    connection.username, connection.password, connection.acceptUntrustedCerts,
+                )
+            ) {
+                return@runBlocking UniversalFile(
+                    name = destName, isDirectory = isDir,
+                    lastModified = System.currentTimeMillis(), length = 0,
+                    provider = this@WebDavProvider, providerId = makeId(newPath), parentId = destParentId
+                )
+            }
             while (true) {
                 try {
                     DavResource(httpClient, oldUrl).move(destUrl, true) {}
@@ -388,6 +414,18 @@ class WebDavProvider(
             val parentPath = pathOf(id).trimEnd('/').substringBeforeLast('/')
             val newPath = "$parentPath/$newName"
             val destUrl = urlOf(makeId(newPath))
+            // Rust MOVE first; failure keeps dav4jvm + watchdog below.
+            if (RustBridge.webDavMove(
+                    baseUrl.toString(), pathOf(id), newPath,
+                    connection.username, connection.password, connection.acceptUntrustedCerts,
+                )
+            ) {
+                return@runBlocking UniversalFile(
+                    name = newName, isDirectory = false,
+                    lastModified = System.currentTimeMillis(), length = 0,
+                    provider = this@WebDavProvider, providerId = makeId(newPath), parentId = parentId(id)
+                )
+            }
             while (true) {
                 try {
                     DavResource(httpClient, oldUrl).move(destUrl, true) {}
@@ -431,7 +469,8 @@ class WebDavProvider(
 
     private fun rustListChildren(id: String): List<UniversalFile>? {
         val json = RustBridge.webDavListJson(
-            baseUrl.toString(), pathOf(id), connection.username, connection.password
+            baseUrl.toString(), pathOf(id), connection.username, connection.password,
+            connection.acceptUntrustedCerts,
         ) ?: return null
         return try {
             val arr = org.json.JSONArray(json)

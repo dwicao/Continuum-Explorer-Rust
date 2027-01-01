@@ -2,9 +2,11 @@
 
 The Rust workspace in `rust/` is the app's non-UI engine. It is built
 **only by GitHub Actions** (`.github/workflows/android.yml`,
-`.github/workflows/release.yml`) with cargo-ndk into
-`app/src/main/jniLibs/arm64-v8a/libcontinuum_explorer.so` at API 28
-(matching `minSdk 28`). Never build it locally; there is no local
+`.github/workflows/release.yml`) with cargo-ndk and **NDK r28**
+(16 KB page-size alignment by default; CI verifies every LOAD segment
+of the `.so` is at least 16 KB-aligned, ahead of Play's Feb 2027
+requirement) into `app/src/main/jniLibs/arm64-v8a/libcontinuum_explorer.so`
+at API 28 (matching `minSdk 28`). Never build it locally; there is no local
 toolchain requirement for contributors. Gradle packages the prebuilt
 `.so` from `jniLibs` like any other native library (legacy packaging).
 
@@ -15,9 +17,9 @@ toolchain requirement for contributors. Gradle packages the prebuilt
 | `continuum-core` | Typed errors, `CancellationToken`, `/proc/mounts` parsing + filesystem-type naming (port of `FileSystemUtils`), external-storage path rules, restricted-path rules (port of `RestrictedCache`), NAME/DATE/SIZE sort primitives (port of `FileExplorerState.sortFiles` columns 0–2), IEC size formatting. |
 | `continuum-domain` | `FileEntry`/`ProviderKind`/`LibraryItem`/`NetworkProtocol` data shapes, the full `SearchManager` query engine (tokenize → left-associative AND/OR/NOT parse → evaluate; `kind:` terms; `*`/`?` globs), extension classification (port of `getFileKind`/`getFileType` lists), and the settings-backup JSON codec (port of `SettingsBackupManager`'s document shape). |
 | `continuum-fs` | Plain-path filesystem engine: directory listing, metadata, recursive copy/move/delete (overwrite semantics mirroring `LocalProvider`), tree-size accounting with symlink-loop guards, unique-name allocation. SAF/Shizuku `content://`/restricted paths never enter this crate — Kotlin adapters resolve them first. |
-| `continuum-archive` | ZIP entry listing (name/is_dir/size/compressed/mtime), single-entry extraction, ZIP creation via the `zip` crate. Plain files only; Kotlin copies URI archives to cache files first. 7z/RAR reading stays on Kotlin commons-compress in wave 1. |
-| `continuum-media` | Music grouping/sorting (albums, artists, track order — port of `MusicMetadataManager`'s shaping half), gallery/video folder grouping, `.m3u`/`.m3u8`/`.wpl` playlist parsing. Tag/MediaStore retrieval stays in Kotlin. |
-| `continuum-network` | Blocking std-only FTP client (passive mode, plain FTP: USER/PASS/TYPE I/PASV/LIST/RETR/STOR/DELE/MKD/RMD/RNFR/RNTO/SIZE, Unix + DOS LIST parsing) and a minimal HTTP WebDAV client (PROPFIND/GET/PUT/DELETE/MKCOL/MOVE, Basic auth, chunked-aware streaming). FTPS, HTTPS WebDAV, SFTP (JSch) and SMB (smbj) stay on their Kotlin libraries in wave 1. |
+| `continuum-archive` | ZIP entry listing (name/is_dir/size/compressed/mtime), single-entry extraction, ZIP creation via the `zip` crate; 7z listing/extraction via `sevenz-rust`. Plain files only; Kotlin copies URI archives to cache files first. RAR stays on Kotlin (unrar is C + licensed). |
+| `continuum-media` | Music grouping/sorting (albums, artists, track order — port of `MusicMetadataManager`'s shaping half), gallery/video folder grouping, `.m3u`/`.m3u8`/`.wpl` playlist parsing, and batch audio-tag scanning via `lofty` (bounded 3-thread pool; Kotlin merges `MediaMetadataRetriever` per file when lofty finds nothing). MediaStore queries stay in Kotlin. |
+| `continuum-network` | Blocking FTP client (passive mode; plain FTP plus FTPS via rustls `AUTH TLS` + PBSZ 0 + PROT P upgrade, webpki roots; trust-all FTPS errors back to Kotlin commons-net), WebDAV client (plain HTTP over std; HTTPS via reqwest blocking + rustls, honoring accept-untrusted-certs), and SFTP over russh/russh-sftp (password auth; JSch-compatible `type:base64` host-key pinning with silent TOFU, per-operation connections). SMB stays on smbj/Kotlin. |
 | `continuum-android` | All JNI entry points for `com.troikoss.continuum_explorer.managers.RustBridge` — the `.so`. Every entry point runs under `catch_unwind`; release profiles keep unwind semantics (never `panic = "abort"`). |
 
 ## FFI surface
@@ -29,34 +31,46 @@ bytes never cross JNI — downloads/uploads stream to local files in Rust.
 | Native | Used by (Kotlin call site) |
 | --- | --- |
 | `nativeVersion` / `nativePing` | `RustBridge.init()` probe from `MainApplication` |
-| `nativeSearchMatches` | `SearchManager.matches` (skipped for `kind:` queries) |
+| `nativeSearchMatches` / `nativeSearchFilterBatch` | `SearchManager.matches` and batch list filtering (query parsed once per list; skipped for `kind:` queries) |
+| `nativeSearchLocal` | `SearchManager.searchDirectory` single-call recursive search (`continuum-fs::search_local`) |
 | `nativeSortIndices` | `FileExplorerState.sortFiles` (NAME/DATE/SIZE only) |
 | `nativeListDir` | `LocalProvider.listChildren` |
 | `nativeTreeSize` | `FileOperations.calculateSizeRecursively` (LocalProvider only) |
 | `nativeIsExternalStoragePath` / `nativeFsTypeForPath` | `FileSystemUtils` |
-| `nativeZipList` / `nativeZipExtract` | `ZipUtils.getZipEntriesFile` (extract bridged, wiring follows list parity) |
-| `nativeFtpList/Download/Upload/Delete/Mkdir/Rename` | `FtpProvider` list/delete/mkdir wired; download/upload/rename bridged (streams stay commons-net until parity is device-verified) |
-| `nativeWebDavList/Download/Upload/Delete/Mkdir/Move` | `WebDavProvider` list/delete wired; the rest bridged |
+| `nativeZipList` / `nativeZipExtract` / `nativeSevenZipList` / `nativeSevenZipExtract` | `ZipUtils` listing + per-entry extraction (plain files) |
+| `nativeFsCopy/Move/Delete/CreateDir/CreateFile/Rename/SetLastModified` | `LocalProvider` mutations (recursive ops in Rust) |
+| `nativeFormatDurationMs` | `PopUpActivity.formatDurationMs`, `VideoPlayerActivity.formatTime` |
+| `nativeScanAudioTags` | `MusicMetadataManager.scanLocalFolder` (batch lofty scan) |
+| `nativeFtpList/Download/Upload/Delete/Mkdir/Rename` (+TLS flags) | `FtpProvider` list/delete/mkdir/move/rename/copyFrom (passive; FTPS included) |
+| `nativeWebDavList/Download/Upload/Delete/Mkdir/Move` (+accept-untrusted) | `WebDavProvider` list/delete/mkdir/move/rename |
+| `nativeSftpProbe/List/Download/Upload/Remove/Mkdir/Rename` | `SftpProvider` (password auth; header JSON carries the observed host-key pin/fingerprint for the shared SecurePrefs TOFU store) |
 
 ## Fallback rules (Kotlin stays authoritative)
 
 Rust is always optional (`RustBridge.available`). Missing `.so`, host unit
-tests, FTPS/HTTPS endpoints, `kind:` searches, TYPE/MUSIC_* sort columns,
-playlist DATE sorts, restricted SAF/Shizuku paths, and any native failure
-all degrade to the pre-Rust Kotlin behavior verbatim. A batch hit counter
-(`RustBridge.hitCount()`) feeds logcat verification.
+tests, private-key SFTP auth, trust-all FTPS, active-mode FTP, `kind:`
+searches, TYPE/MUSIC_* sort columns, playlist DATE sorts, restricted
+SAF/Shizuku paths, and any native failure all degrade to the pre-Rust
+Kotlin behavior verbatim. A batch hit counter (`RustBridge.hitCount()`)
+feeds logcat verification. Performance work (wave 2): the search query is
+parsed once per batch/recursive search instead of per file; sort lowercases
+names once per sort instead of per comparison; tag scans run on a bounded
+3-thread pool; copy paths stream through temp files instead of whole-file
+buffers. Criterion baselines live in `continuum-core`/`continuum-domain`
+benches (advisory CI job).
 
 MUST-Kotlin areas (see `PORTING-MAP.md` for the per-file classification):
 all Compose UI and Activities, SAF (`DocumentFile`), Shizuku + AIDL user
 service (runs in an `app_process` Java process), Media3 playback +
 `MediaSessionService`, AndroidX PDF viewer, Coil, notifications,
-foreground services, intents/shortcuts/FileProvider sharing, SFTP/SMB
-engines, and the Apache FTP Server host service.
+foreground services, intents/shortcuts/FileProvider sharing, the SMB
+engine (smbj; no maintained pure-Rust SMB client), private-key SFTP auth
+(JSch), RAR reading, and the Apache FTP Server host service.
 
 ## Release profile
 
 Workspace `rust/Cargo.toml`: `opt-level = 3`, `codegen-units = 1`,
-thin LTO, `strip = true`, unwind semantics kept so `catch_unwind`
+fat LTO, `strip = true`, unwind semantics kept so `catch_unwind`
 protects the JVM. R8 keeps `RustBridge` members via explicit rules in
 `app/proguard-rules.pro`.
 
@@ -80,10 +94,12 @@ Checklist:
 3. ZIP browse/extract (plain + in-archive navigation); 7z still opens.
 4. Search: plain text, quoted phrases, `AND/OR/NOT`, globs, `kind:`.
 5. Sort by name/date/size ascending and descending (folders first).
-6. FTP (plain, passive): browse, create folder, delete file.
-   FTPS connection still works via the Kotlin path.
-7. WebDAV over http: browse + delete. https connection still works.
-8. SMB/SFTP connections still work (unchanged Kotlin engines).
+6. FTP (plain + FTPS, passive): browse, create folder, delete, rename,
+   copy between folders. Active mode still works via commons-net.
+7. WebDAV over http and https: browse, create folder, delete, move/rename.
+8. SFTP (password auth): browse, create folder, delete, rename, copy.
+   First connect persists the host key (TOFU); a changed key must fail
+   with the fingerprint error. Key-auth and SMB still use Kotlin engines.
 9. Music/gallery/videos libraries populate; playback + media controls.
 10. PDF opens; text editor opens/saves; FTP server toggles from settings.
 11. Settings backup export → wipe → import round-trip.

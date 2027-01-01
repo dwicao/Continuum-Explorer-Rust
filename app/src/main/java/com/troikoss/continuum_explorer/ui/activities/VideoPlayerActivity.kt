@@ -1,5 +1,7 @@
 package com.troikoss.continuum_explorer.ui.activities
 
+import com.troikoss.continuum_explorer.managers.RustBridge
+
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.net.Uri
@@ -1310,6 +1312,8 @@ fun VideoPlayerScreen(
 
 @SuppressLint("DefaultLocale")
 fun formatTime(ms: Long): String {
+    // Rust engine formats identically (%02d:%02d / %d:%02d:%02d); null keeps Kotlin.
+    RustBridge.formatDurationMs(ms)?.let { return it }
     val totalSeconds = ms / 1000
     val hours   = totalSeconds / 3600
     val minutes = (totalSeconds % 3600) / 60

@@ -26,6 +26,8 @@ impl SortColumn {
 }
 
 /// Kotlin NAME compare: `f1.name.lowercase().compareTo(f2.name.lowercase())`.
+/// Allocates (full Unicode lowercase); hot paths must use `sort_indices`,
+/// which precomputes lowercase keys once per sort instead.
 pub fn compare_names(a: &str, b: &str) -> Ordering {
     a.to_lowercase().cmp(&b.to_lowercase())
 }
@@ -94,6 +96,14 @@ pub fn sort_indices(
     ascending: bool,
 ) -> Vec<i32> {
     let n = names.len().min(is_dir.len()).min(lengths.len()).min(modified.len());
+    // Wave-2 perf: precompute lowercase name keys ONCE (decorate-sort-
+    // undecorate). Wave 1 lowercased both operands on every comparison,
+    // allocating 2 Strings per compare (O(n log n) allocations per sort).
+    let lower_keys: Vec<String> = if column == SortColumn::Name {
+        names[..n].iter().map(|name| name.to_lowercase()).collect()
+    } else {
+        Vec::new()
+    };
     let mut idx: Vec<usize> = (0..n).collect();
     idx.sort_by(|&a, &b| {
         match (is_dir[a], is_dir[b]) {
@@ -102,7 +112,7 @@ pub fn sort_indices(
             _ => {}
         }
         let ord = match column {
-            SortColumn::Name => compare_names(&names[a], &names[b]),
+            SortColumn::Name => lower_keys[a].cmp(&lower_keys[b]),
             SortColumn::Date => modified[a].cmp(&modified[b]),
             SortColumn::Size => lengths[a].cmp(&lengths[b]),
         };

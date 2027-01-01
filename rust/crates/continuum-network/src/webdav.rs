@@ -1,8 +1,8 @@
-//! Minimal WebDAV client over plain HTTP/1.1 (std only): PROPFIND listing,
-//! GET download, PUT upload, DELETE, MKCOL, MOVE.
-//! HTTPS endpoints return `Unsupported` — the JNI layer then yields
-//! no-result and Kotlin keeps its dav4jvm/OkHttp path (which also owns the
-//! trust-all-certs and watchdog behaviors).
+//! Minimal WebDAV client: plain HTTP/1.1 over std (no TLS stack needed)
+//! and HTTPS via a reqwest blocking client (rustls + webpki roots).
+//! PROPFIND listing, GET download, PUT upload, DELETE, MKCOL, MOVE.
+//! The HTTPS path honors acceptUntrustedCerts via
+//! `danger_accept_invalid_certs`, matching the Kotlin dav4jvm setting.
 
 use super::{
     base64_encode, parse_http_date, percent_decode, percent_encode_path, RemoteEntry,
@@ -21,6 +21,12 @@ pub struct WebDavClient {
     prefix: String,
     user: String,
     password: String,
+    /// Full base URL (used by the reqwest HTTPS path).
+    base_url: String,
+    https: bool,
+    #[allow(dead_code)]
+    accept_untrusted: bool,
+    client2: Option<reqwest::blocking::Client>,
 }
 
 struct ResponseInfo {
@@ -30,11 +36,25 @@ struct ResponseInfo {
 }
 
 impl WebDavClient {
-    /// Parse `scheme://authority[/prefix]`. Only `http` is supported.
+    /// Parse `scheme://authority[/prefix]` (http + https).
     pub fn new(base_url: &str, user: &str, password: &str) -> Result<Self> {
-        let rest = base_url
-            .strip_prefix("http://")
-            .ok_or_else(|| Error("unsupported-scheme".to_string()))?;
+        Self::new_tls(base_url, user, password, false)
+    }
+
+    pub fn new_tls(
+        base_url: &str,
+        user: &str,
+        password: &str,
+        #[allow(dead_code)]
+    accept_untrusted: bool,
+    ) -> Result<Self> {
+        let (rest, https) = if let Some(r) = base_url.strip_prefix("https://") {
+            (r, true)
+        } else if let Some(r) = base_url.strip_prefix("http://") {
+            (r, false)
+        } else {
+            return err("unsupported-scheme");
+        };
         let (authority, prefix) = match rest.find('/') {
             Some(i) => (rest[..i].to_string(), rest[i..].trim_end_matches('/').to_string()),
             None => (rest.to_string(), String::new()),
@@ -42,11 +62,30 @@ impl WebDavClient {
         if authority.is_empty() {
             return err("empty authority");
         }
+        let client2 = if https {
+            // Auth is applied per-request (with_auth): reqwest 0.12 has no
+            // builder-level basic_auth, and the header value is shared
+            // with the plain-HTTP std path.
+            let store = reqwest::blocking::Client::builder()
+                .timeout(TIMEOUT)
+                .danger_accept_invalid_certs(accept_untrusted);
+            Some(
+                store
+                    .build()
+                    .map_err(|e| Error(format!("reqwest build: {e}")))?,
+            )
+        } else {
+            None
+        };
         Ok(Self {
             authority,
             prefix,
             user: user.to_string(),
             password: password.to_string(),
+            base_url: base_url.trim_end_matches('/').to_string(),
+            https,
+            accept_untrusted,
+            client2,
         })
     }
 
@@ -134,6 +173,9 @@ impl WebDavClient {
     }
 
     pub fn list(&self, dav_path: &str) -> Result<Vec<RemoteEntry>> {
+        if self.https {
+            return self.list_https(dav_path);
+        }
         let (mut reader, info) = self.request("PROPFIND", dav_path, &[], None)?;
         if info.status != 207 {
             return err(format!("PROPFIND -> {}", info.status));
@@ -145,6 +187,9 @@ impl WebDavClient {
     }
 
     pub fn download(&self, dav_path: &str, dest: &str) -> Result<()> {
+        if self.https {
+            return self.download_https(dav_path, dest);
+        }
         let (mut reader, info) = self.request("GET", dav_path, &[], None)?;
         if !(200..300).contains(&info.status) {
             return err(format!("GET -> {}", info.status));
@@ -154,6 +199,9 @@ impl WebDavClient {
     }
 
     pub fn upload(&self, src: &str, dav_path: &str) -> Result<()> {
+        if self.https {
+            return self.upload_https(src, dav_path);
+        }
         let len = std::fs::metadata(src)?.len();
         let mut reader = self.send_head("PUT", dav_path, &[], Some(len))?;
         let mut file = std::fs::File::open(src)?;
@@ -175,6 +223,9 @@ impl WebDavClient {
     }
 
     pub fn delete(&self, dav_path: &str) -> Result<()> {
+        if self.https {
+            return self.simple_https("DELETE", dav_path, None);
+        }
         let (_r, info) = self.request("DELETE", dav_path, &[], None)?;
         if (200..300).contains(&info.status) {
             Ok(())
@@ -184,6 +235,9 @@ impl WebDavClient {
     }
 
     pub fn make_dir(&self, dav_path: &str) -> Result<()> {
+        if self.https {
+            return self.simple_https("MKCOL", dav_path, None);
+        }
         let (_r, info) = self.request("MKCOL", dav_path, &[], None)?;
         if (200..300).contains(&info.status) {
             Ok(())
@@ -193,6 +247,10 @@ impl WebDavClient {
     }
 
     pub fn move_path(&self, from: &str, to: &str) -> Result<()> {
+        if self.https {
+            let destination = format!("{}{}", self.base_url, self.url_path(to));
+            return self.simple_https("MOVE", from, Some(&destination));
+        }
         let destination = format!("http://{}{}", self.authority, self.url_path(to));
         let headers = vec![("Destination".to_string(), destination)];
         let (_r, info) = self.request("MOVE", from, &headers, None)?;
@@ -200,6 +258,91 @@ impl WebDavClient {
             Ok(())
         } else {
             err(format!("MOVE -> {}", info.status))
+        }
+    }
+}
+
+impl WebDavClient {
+    fn with_auth(
+        &self,
+        req: reqwest::blocking::RequestBuilder,
+    ) -> reqwest::blocking::RequestBuilder {
+        match self.auth_header() {
+            Some(h) => req.header("Authorization", h),
+            None => req,
+        }
+    }
+
+    fn https_url(&self, dav_path: &str) -> String {
+        format!("{}{}", self.base_url, self.url_path(dav_path))
+    }
+
+    fn client2(&self) -> Result<&reqwest::blocking::Client> {
+        self.client2
+            .as_ref()
+            .ok_or_else(|| Error("https client missing".to_string()))
+    }
+
+    fn list_https(&self, dav_path: &str) -> Result<Vec<RemoteEntry>> {
+        let resp = self.with_auth(
+            self.client2()?
+                .request(reqwest::Method::from_bytes(b"PROPFIND").unwrap(), self.https_url(dav_path))
+                .header("Depth", "1"),
+        )
+            .send()
+            .map_err(|e| Error(format!("PROPFIND https: {e}")))?;
+        if resp.status().as_u16() != 207 {
+            return err(format!("PROPFIND https -> {}", resp.status()));
+        }
+        let xml = resp.text().map_err(|e| Error(format!("body: {e}")))?;
+        Ok(parse_propfind(&xml, dav_path))
+    }
+
+    fn download_https(&self, dav_path: &str, dest: &str) -> Result<()> {
+        let mut resp = self.with_auth(self.client2()?.get(self.https_url(dav_path)))
+            .send()
+            .map_err(|e| Error(format!("GET https: {e}")))?;
+        if !resp.status().is_success() {
+            return err(format!("GET https -> {}", resp.status()));
+        }
+        let mut file = std::fs::File::create(dest)?;
+        std::io::copy(&mut resp, &mut file)
+            .map_err(|e| Error(format!("download write: {e}")))?;
+        Ok(())
+    }
+
+    fn upload_https(&self, src: &str, dav_path: &str) -> Result<()> {
+        let bytes = std::fs::read(src)?;
+        let resp = self.with_auth(self.client2()?.put(self.https_url(dav_path)))
+            .body(bytes)
+            .send()
+            .map_err(|e| Error(format!("PUT https: {e}")))?;
+        if resp.status().is_success() {
+            Ok(())
+        } else {
+            err(format!("PUT https -> {}", resp.status()))
+        }
+    }
+
+    fn simple_https(
+        &self,
+        method: &str,
+        dav_path: &str,
+        destination: Option<&str>,
+    ) -> Result<()> {
+        let m = reqwest::Method::from_bytes(method.as_bytes())
+            .map_err(|_| Error(format!("bad method {method}")))?;
+        let mut req = self.with_auth(self.client2()?.request(m, self.https_url(dav_path)));
+        if let Some(d) = destination {
+            req = req.header("Destination", d);
+        }
+        let resp = req
+            .send()
+            .map_err(|e| Error(format!("{method} https: {e}")))?;
+        if resp.status().is_success() {
+            Ok(())
+        } else {
+            err(format!("{method} https -> {}", resp.status()))
         }
     }
 }
@@ -520,7 +663,9 @@ mod tests {
 
     #[test]
     fn base_parsing() {
-        assert!(WebDavClient::new("https://example.com/dav", "u", "p").is_err());
+        // Wave 2: https is supported via reqwest; only unknown schemes fail.
+        assert!(WebDavClient::new("https://example.com/dav", "u", "p").is_ok());
+        assert!(WebDavClient::new("ftp://example.com/dav", "u", "p").is_err());
         let c = WebDavClient::new("http://example.com:8080/dav", "u", "p").unwrap();
         assert_eq!(c.url_path("/a b/c.txt"), "/dav/a%20b/c.txt");
     }

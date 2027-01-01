@@ -200,6 +200,27 @@ object ZipUtils {
     }
 
     private fun get7zEntriesFile(file: File): List<RawEntry> {
+        // Rust sevenz-rust listing first; null keeps commons-compress below.
+        RustBridge.sevenZipListJson(file.absolutePath)?.let { json ->
+            try {
+                val arr = org.json.JSONArray(json)
+                val rustList = ArrayList<RawEntry>(arr.length())
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    rustList.add(
+                        RawEntry(
+                            o.optString("name"),
+                            o.optBoolean("is_dir"),
+                            o.optLong("mtime_ms"),
+                            o.optLong("size").coerceAtLeast(0),
+                        )
+                    )
+                }
+                return rustList
+            } catch (_: Exception) {
+                // fall through to SevenZFile
+            }
+        }
         val list = ArrayList<RawEntry>()
         try {
             SevenZFile.builder().setFile(file).get().use { sevenZ ->
@@ -324,6 +345,22 @@ object ZipUtils {
                 
                 // For 7z, we have to find the entry and extract it to a temporary stream.
                 // SevenZFile doesn't support multiple concurrent input streams easily.
+                // Rust sevenz-rust extracts to a temp file first; any failure
+                // keeps the SevenZFile streaming path below.
+                val rustTmp = File.createTempFile("7zentry-", ".tmp", context.cacheDir)
+                if (RustBridge.sevenZipExtract(file.absolutePath, entryPath, rustTmp.absolutePath)) {
+                    return@withContext object : InputStream() {
+                        private val delegate = java.io.FileInputStream(rustTmp)
+                        override fun read(): Int = delegate.read()
+                        override fun read(b: ByteArray, off: Int, len: Int): Int = delegate.read(b, off, len)
+                        override fun close() {
+                            try { delegate.close() } catch (_: Throwable) {}
+                            rustTmp.delete()
+                            if (archiveSource is Uri) file.delete()
+                        }
+                    }
+                }
+                rustTmp.delete()
                 try {
                     val sevenZ = SevenZFile.builder().setFile(file).get()
                     var entry = sevenZ.nextEntry
@@ -497,7 +534,12 @@ object ZipUtils {
                                     if (FileOperationsManager.isCancelled.value) break
                                     
                                     try {
-                                        FileOutputStream(outFile).use { output ->
+                                        // Rust sevenz-rust per-entry extract first (no
+                                        // fine-grained progress for this entry; totals
+                                        // still advance). Failure keeps the copy below.
+                                        if (RustBridge.sevenZipExtract(zipFile.absolutePath, entry.name, outFile.absolutePath)) {
+                                            globalBytesProcessed += entry.size.coerceAtLeast(0)
+                                        } else FileOutputStream(outFile).use { output ->
                                             var totalEntryRead = 0L
                                             var bytesRead = sevenZ.read(buffer)
                                             while (bytesRead >= 0) {
@@ -599,7 +641,12 @@ object ZipUtils {
                         if (FileOperationsManager.isCancelled.value) break
 
                         try {
-                            zip4jFile.getInputStream(entry).use { input ->
+                            // Rust `zip` crate per-entry extract first; encrypted
+                            // or otherwise unreadable entries keep zip4j below
+                            // (with the password from the encrypted branch above).
+                            if (RustBridge.zipExtract(zipFile.absolutePath, entry.fileName, outFile.absolutePath)) {
+                                globalBytesProcessed += entry.uncompressedSize.coerceAtLeast(0)
+                            } else zip4jFile.getInputStream(entry).use { input ->
                                 FileOutputStream(outFile).use { output ->
                                     var bytesRead = input.read(buffer)
                                     while (bytesRead >= 0) {

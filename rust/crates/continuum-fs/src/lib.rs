@@ -147,12 +147,77 @@ pub fn rename_to(path: &str, new_name: &str) -> Result<FileEntry> {
 }
 
 pub fn set_last_modified_ms(path: &str, ms: i64) -> Result<bool> {
-    // std has no mtime setter; use `filetime`-free approach via utimensat
-    // through libc-free /usr/bin/touch is not available on Android.
-    // Best effort: opening for append does not change mtime reliably, so
-    // report false and let the Kotlin caller use java.io.File.setLastModified.
-    let _ = (path, ms);
-    Ok(false)
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(c_path) = std::ffi::CString::new(std::path::Path::new(path).as_os_str().as_bytes()) else {
+            return Ok(false);
+        };
+        let secs = ms.div_euclid(1000);
+        let nanos = (ms.rem_euclid(1000) * 1_000_000) as i64;
+        // atime left untouched (UTIME_OMIT); only mtime is set, mirroring
+        // java.io.File.setLastModified semantics.
+        let times = [
+            libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_OMIT as _ },
+            libc::timespec { tv_sec: secs as _, tv_nsec: nanos as _ },
+        ];
+        let rc = unsafe { libc::utimensat(libc::AT_FDCWD, c_path.as_ptr(), times.as_ptr(), 0) };
+        Ok(rc == 0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, ms);
+        Ok(false)
+    }
+}
+
+/// Single-call recursive local search (wave-2 perf): walks the tree in
+/// Rust, parses the query once, and returns matching entries only — no
+/// per-directory JNI round-trips and no Kotlin objects for non-matches.
+/// Mirrors `SearchManager.searchDirectory`: `.metadata` entries are
+/// skipped; symlinked directories are visited at most once (canonical
+/// visited set) to avoid loops.
+pub fn search_local(root: &str, query: &str, recursive: bool) -> Vec<FileEntry> {
+    use continuum_domain::search;
+    let expr = search::parse_query(query);
+    let mut out = Vec::new();
+    let mut visited: HashSet<PathBuf> = HashSet::new();
+    let mut stack: Vec<PathBuf> = vec![PathBuf::from(root)];
+    while let Some(dir) = stack.pop() {
+        if let Ok(canon) = fs::canonicalize(&dir) {
+            if !visited.insert(canon) {
+                continue;
+            }
+        }
+        let Ok(read) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut children: Vec<PathBuf> = read.flatten().map(|e| e.path()).collect();
+        children.sort();
+        // Push subdirectories in reverse so traversal order is stable.
+        let mut subdirs: Vec<PathBuf> = Vec::new();
+        for child in children {
+            let Some(entry) = entry_from_path(&child) else {
+                continue;
+            };
+            if entry.name == ".metadata" {
+                continue;
+            }
+            let mime = entry.mime_type.clone();
+            if search::evaluate(&expr, &entry.name, entry.is_directory, mime.as_deref(), None) {
+                out.push(entry.clone());
+            }
+            if entry.is_directory {
+                subdirs.push(child);
+            }
+        }
+        if recursive {
+            for sub in subdirs.into_iter().rev() {
+                stack.push(sub);
+            }
+        }
+    }
+    out
 }
 
 /// Recursive total size (port of `calculateSizeRecursively` for plain paths).

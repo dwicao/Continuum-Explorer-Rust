@@ -230,15 +230,25 @@ pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge
     guard(false, || continuum_archive::extract_entry(&archive, &entry, &dest).is_ok()) as jboolean
 }
 
-// --- FTP (plain, passive). Empty string / false = fall back to Kotlin. ---
+// --- FTP (passive; FTPS upgrade when use_tls). Empty/false = Kotlin fallback. ---
 
 fn ftp_connect(
     host: &str,
     port: jint,
     user: &str,
     pass: &str,
+    use_tls: bool,
+    accept_untrusted: bool,
 ) -> Option<continuum_network::ftp::FtpClient> {
-    continuum_network::ftp::FtpClient::connect(host, port.max(0) as u16, user, pass).ok()
+    continuum_network::ftp::FtpClient::connect(
+        host,
+        port.max(0) as u16,
+        user,
+        pass,
+        use_tls,
+        accept_untrusted,
+    )
+    .ok()
 }
 
 #[no_mangle]
@@ -252,13 +262,15 @@ pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge
     user: JString<'local>,
     pass: JString<'local>,
     path: JString<'local>,
+    use_tls: jboolean,
+    accept_untrusted: jboolean,
 ) -> JString<'local> {
     let host = read_string(&mut env, &host);
     let user = read_string(&mut env, &user);
     let pass = read_string(&mut env, &pass);
     let path = read_string(&mut env, &path);
     let json = guard(String::new(), || {
-        let Some(mut client) = ftp_connect(&host, port, &user, &pass) else {
+        let Some(mut client) = ftp_connect(&host, port, &user, &pass, use_tls != 0, accept_untrusted != 0) else {
             return String::new();
         };
         let result = match client.list(&path) {
@@ -283,6 +295,8 @@ pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge
     pass: JString<'local>,
     remote: JString<'local>,
     dest: JString<'local>,
+    use_tls: jboolean,
+    accept_untrusted: jboolean,
 ) -> jboolean {
     let host = read_string(&mut env, &host);
     let user = read_string(&mut env, &user);
@@ -290,7 +304,7 @@ pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge
     let remote = read_string(&mut env, &remote);
     let dest = read_string(&mut env, &dest);
     guard(false, || {
-        let Some(mut client) = ftp_connect(&host, port, &user, &pass) else {
+        let Some(mut client) = ftp_connect(&host, port, &user, &pass, use_tls != 0, accept_untrusted != 0) else {
             return false;
         };
         let ok = client.download(&remote, &dest).is_ok();
@@ -311,6 +325,8 @@ pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge
     pass: JString<'local>,
     src: JString<'local>,
     remote: JString<'local>,
+    use_tls: jboolean,
+    accept_untrusted: jboolean,
 ) -> jboolean {
     let host = read_string(&mut env, &host);
     let user = read_string(&mut env, &user);
@@ -318,7 +334,7 @@ pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge
     let src = read_string(&mut env, &src);
     let remote = read_string(&mut env, &remote);
     guard(false, || {
-        let Some(mut client) = ftp_connect(&host, port, &user, &pass) else {
+        let Some(mut client) = ftp_connect(&host, port, &user, &pass, use_tls != 0, accept_untrusted != 0) else {
             return false;
         };
         let ok = client.upload(&src, &remote).is_ok();
@@ -338,13 +354,15 @@ pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge
     user: JString<'local>,
     pass: JString<'local>,
     path: JString<'local>,
+    use_tls: jboolean,
+    accept_untrusted: jboolean,
 ) -> jboolean {
     let host = read_string(&mut env, &host);
     let user = read_string(&mut env, &user);
     let pass = read_string(&mut env, &pass);
     let path = read_string(&mut env, &path);
     guard(false, || {
-        let Some(mut client) = ftp_connect(&host, port, &user, &pass) else {
+        let Some(mut client) = ftp_connect(&host, port, &user, &pass, use_tls != 0, accept_untrusted != 0) else {
             return false;
         };
         let ok = client.delete(&path).is_ok();
@@ -364,13 +382,15 @@ pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge
     user: JString<'local>,
     pass: JString<'local>,
     path: JString<'local>,
+    use_tls: jboolean,
+    accept_untrusted: jboolean,
 ) -> jboolean {
     let host = read_string(&mut env, &host);
     let user = read_string(&mut env, &user);
     let pass = read_string(&mut env, &pass);
     let path = read_string(&mut env, &path);
     guard(false, || {
-        let Some(mut client) = ftp_connect(&host, port, &user, &pass) else {
+        let Some(mut client) = ftp_connect(&host, port, &user, &pass, use_tls != 0, accept_untrusted != 0) else {
             return false;
         };
         let ok = client.make_dir(&path).is_ok();
@@ -391,6 +411,8 @@ pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge
     pass: JString<'local>,
     from: JString<'local>,
     to: JString<'local>,
+    use_tls: jboolean,
+    accept_untrusted: jboolean,
 ) -> jboolean {
     let host = read_string(&mut env, &host);
     let user = read_string(&mut env, &user);
@@ -398,7 +420,7 @@ pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge
     let from = read_string(&mut env, &from);
     let to = read_string(&mut env, &to);
     guard(false, || {
-        let Some(mut client) = ftp_connect(&host, port, &user, &pass) else {
+        let Some(mut client) = ftp_connect(&host, port, &user, &pass, use_tls != 0, accept_untrusted != 0) else {
             return false;
         };
         let ok = client.rename(&from, &to).is_ok();
@@ -407,7 +429,7 @@ pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge
     }) as jboolean
 }
 
-// --- WebDAV (plain HTTP only; HTTPS yields "" and Kotlin takes over). ---
+// --- WebDAV (plain HTTP std client; HTTPS via reqwest, see network crate). ---
 
 #[no_mangle]
 pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge_nativeWebDavList<
@@ -419,13 +441,14 @@ pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge
     path: JString<'local>,
     user: JString<'local>,
     pass: JString<'local>,
+    accept_untrusted: jboolean,
 ) -> JString<'local> {
     let base_url = read_string(&mut env, &base_url);
     let path = read_string(&mut env, &path);
     let user = read_string(&mut env, &user);
     let pass = read_string(&mut env, &pass);
     let json = guard(String::new(), || {
-        let Ok(client) = continuum_network::webdav::WebDavClient::new(&base_url, &user, &pass) else {
+        let Ok(client) = continuum_network::webdav::WebDavClient::new_tls(&base_url, &user, &pass, accept_untrusted != 0) else {
             return String::new();
         };
         match client.list(&path) {
@@ -447,6 +470,7 @@ pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge
     user: JString<'local>,
     pass: JString<'local>,
     dest: JString<'local>,
+    accept_untrusted: jboolean,
 ) -> jboolean {
     let base_url = read_string(&mut env, &base_url);
     let path = read_string(&mut env, &path);
@@ -454,7 +478,7 @@ pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge
     let pass = read_string(&mut env, &pass);
     let dest = read_string(&mut env, &dest);
     guard(false, || {
-        let Ok(client) = continuum_network::webdav::WebDavClient::new(&base_url, &user, &pass) else {
+        let Ok(client) = continuum_network::webdav::WebDavClient::new_tls(&base_url, &user, &pass, accept_untrusted != 0) else {
             return false;
         };
         client.download(&path, &dest).is_ok()
@@ -472,6 +496,7 @@ pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge
     user: JString<'local>,
     pass: JString<'local>,
     src: JString<'local>,
+    accept_untrusted: jboolean,
 ) -> jboolean {
     let base_url = read_string(&mut env, &base_url);
     let path = read_string(&mut env, &path);
@@ -479,7 +504,7 @@ pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge
     let pass = read_string(&mut env, &pass);
     let src = read_string(&mut env, &src);
     guard(false, || {
-        let Ok(client) = continuum_network::webdav::WebDavClient::new(&base_url, &user, &pass) else {
+        let Ok(client) = continuum_network::webdav::WebDavClient::new_tls(&base_url, &user, &pass, accept_untrusted != 0) else {
             return false;
         };
         client.upload(&src, &path).is_ok()
@@ -496,13 +521,14 @@ pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge
     path: JString<'local>,
     user: JString<'local>,
     pass: JString<'local>,
+    accept_untrusted: jboolean,
 ) -> jboolean {
     let base_url = read_string(&mut env, &base_url);
     let path = read_string(&mut env, &path);
     let user = read_string(&mut env, &user);
     let pass = read_string(&mut env, &pass);
     guard(false, || {
-        let Ok(client) = continuum_network::webdav::WebDavClient::new(&base_url, &user, &pass) else {
+        let Ok(client) = continuum_network::webdav::WebDavClient::new_tls(&base_url, &user, &pass, accept_untrusted != 0) else {
             return false;
         };
         client.delete(&path).is_ok()
@@ -519,13 +545,14 @@ pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge
     path: JString<'local>,
     user: JString<'local>,
     pass: JString<'local>,
+    accept_untrusted: jboolean,
 ) -> jboolean {
     let base_url = read_string(&mut env, &base_url);
     let path = read_string(&mut env, &path);
     let user = read_string(&mut env, &user);
     let pass = read_string(&mut env, &pass);
     guard(false, || {
-        let Ok(client) = continuum_network::webdav::WebDavClient::new(&base_url, &user, &pass) else {
+        let Ok(client) = continuum_network::webdav::WebDavClient::new_tls(&base_url, &user, &pass, accept_untrusted != 0) else {
             return false;
         };
         client.make_dir(&path).is_ok()
@@ -543,6 +570,7 @@ pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge
     to: JString<'local>,
     user: JString<'local>,
     pass: JString<'local>,
+    accept_untrusted: jboolean,
 ) -> jboolean {
     let base_url = read_string(&mut env, &base_url);
     let from = read_string(&mut env, &from);
@@ -550,11 +578,488 @@ pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge
     let user = read_string(&mut env, &user);
     let pass = read_string(&mut env, &pass);
     guard(false, || {
-        let Ok(client) = continuum_network::webdav::WebDavClient::new(&base_url, &user, &pass) else {
+        let Ok(client) = continuum_network::webdav::WebDavClient::new_tls(&base_url, &user, &pass, accept_untrusted != 0) else {
             return false;
         };
         client.move_path(&from, &to).is_ok()
     }) as jboolean
+}
+
+
+// --- Wave 2: batch search, recursive search, fs ops, 7z, durations, tags, SFTP. ---
+// Same contract as wave 1: empty/false = no result, Kotlin falls back verbatim.
+
+/// Batch search filter: parse the query once, evaluate over arrays.
+/// Returns per-entry match flags (empty array on any failure).
+/// Empty mime string means "no mime type".
+#[no_mangle]
+pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge_nativeSearchFilterBatch<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    names: JObjectArray<'local>,
+    is_dirs: JBooleanArray<'local>,
+    mimes: JObjectArray<'local>,
+    query: JString<'local>,
+) -> JBooleanArray<'local> {
+    let empty = env.new_boolean_array(0).unwrap_or_default();
+    let names = read_string_array(&mut env, &names);
+    let dirs = read_bool_array(&mut env, &is_dirs);
+    let mimes_raw = read_string_array(&mut env, &mimes);
+    let query = read_string(&mut env, &query);
+    let n = names.len().min(dirs.len()).min(mimes_raw.len());
+    if n == 0 || n != names.len() {
+        return empty;
+    }
+    let mimes: Vec<Option<String>> = mimes_raw
+        .into_iter()
+        .map(|m| if m.is_empty() { None } else { Some(m) })
+        .collect();
+    let flags = guard(Vec::new(), || {
+        continuum_domain::search::filter_batch(&names, &dirs, &mimes, &query)
+    });
+    if flags.len() != n {
+        return empty;
+    }
+    let jflags: Vec<jboolean> = flags.iter().map(|b| *b as jboolean).collect();
+    match env.new_boolean_array(n as i32) {
+        Ok(array) => {
+            let _ = env.set_boolean_array_region(&array, 0, &jflags);
+            array
+        }
+        Err(_) => empty,
+    }
+}
+
+/// Single-call recursive local search (Rust walks; matches only).
+/// JSON array of domain FileEntry objects; "" = fall back.
+#[no_mangle]
+pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge_nativeSearchLocal<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    root: JString<'local>,
+    query: JString<'local>,
+    recursive: jboolean,
+) -> JString<'local> {
+    let root = read_string(&mut env, &root);
+    let query = read_string(&mut env, &query);
+    let json = guard(String::new(), || {
+        let entries = continuum_fs::search_local(&root, &query, recursive != 0);
+        serde_json::to_string(&entries).unwrap_or_default()
+    });
+    out_string(&mut env, &json)
+}
+
+/// Local fs mutations (recursive copy/move/delete live in Rust).
+#[no_mangle]
+pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge_nativeFsCopy<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    src: JString<'local>,
+    dest: JString<'local>,
+) -> jboolean {
+    let src = read_string(&mut env, &src);
+    let dest = read_string(&mut env, &dest);
+    guard(false, || continuum_fs::copy_path(&src, &dest).is_ok()) as jboolean
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge_nativeFsMove<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    src: JString<'local>,
+    dest: JString<'local>,
+) -> jboolean {
+    let src = read_string(&mut env, &src);
+    let dest = read_string(&mut env, &dest);
+    guard(false, || continuum_fs::move_path(&src, &dest).is_ok()) as jboolean
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge_nativeFsDelete<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    path: JString<'local>,
+) -> jboolean {
+    let path = read_string(&mut env, &path);
+    guard(false, || continuum_fs::delete_path(&path).unwrap_or(false)) as jboolean
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge_nativeFsCreateDir<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    path: JString<'local>,
+) -> jboolean {
+    let path = read_string(&mut env, &path);
+    guard(false, || continuum_fs::create_dir(&path).is_ok()) as jboolean
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge_nativeFsCreateFile<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    path: JString<'local>,
+) -> jboolean {
+    let path = read_string(&mut env, &path);
+    guard(false, || continuum_fs::create_file(&path).is_ok()) as jboolean
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge_nativeFsRename<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    path: JString<'local>,
+    new_name: JString<'local>,
+) -> jboolean {
+    let path = read_string(&mut env, &path);
+    let new_name = read_string(&mut env, &new_name);
+    guard(false, || continuum_fs::rename_to(&path, &new_name).is_ok()) as jboolean
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge_nativeFsSetLastModified<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    path: JString<'local>,
+    ms: jlong,
+) -> jboolean {
+    let path = read_string(&mut env, &path);
+    guard(false, || continuum_fs::set_last_modified_ms(&path, ms).unwrap_or(false)) as jboolean
+}
+
+/// 7z listing/extract via sevenz-rust (ZIP stays on the `zip` crate).
+#[no_mangle]
+pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge_nativeSevenZipList<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    path: JString<'local>,
+) -> JString<'local> {
+    let path = read_string(&mut env, &path);
+    let json = guard(String::new(), || match continuum_archive::list_7z_entries(&path) {
+        Ok(entries) => serde_json::to_string(&entries).unwrap_or_default(),
+        Err(_) => String::new(),
+    });
+    out_string(&mut env, &json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge_nativeSevenZipExtract<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    archive: JString<'local>,
+    entry: JString<'local>,
+    dest: JString<'local>,
+) -> jboolean {
+    let archive = read_string(&mut env, &archive);
+    let entry = read_string(&mut env, &entry);
+    let dest = read_string(&mut env, &dest);
+    guard(false, || continuum_archive::extract_7z_entry(&archive, &entry, &dest).is_ok())
+        as jboolean
+}
+
+/// Kotlin-exact duration formatting (`%02d:%02d` / `%d:%02d:%02d`).
+#[no_mangle]
+pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge_nativeFormatDurationMs<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    ms: jlong,
+) -> JString<'local> {
+    let text = guard(String::new(), || continuum_core::format_duration_ms(ms));
+    out_string(&mut env, &text)
+}
+
+/// Batch audio tag scan (lofty): JSON array aligned with `paths`
+/// (null entry = parse failed; Kotlin merges MediaMetadataRetriever).
+#[no_mangle]
+pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge_nativeScanAudioTags<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    paths: JObjectArray<'local>,
+) -> JString<'local> {
+    let paths = read_string_array(&mut env, &paths);
+    if paths.is_empty() {
+        return out_string(&mut env, "[]");
+    }
+    let json = guard(String::new(), || {
+        let scanned = continuum_media::tags::scan_many(&paths);
+        serde_json::to_string(&scanned).unwrap_or_default()
+    });
+    out_string(&mut env, &json)
+}
+
+// --- SFTP (russh). Header JSON on success; "" = Kotlin/JSch fallback. ---
+// Header: {"pin":"algo:base64","fingerprint":"SHA256:..."}
+// (list adds "entries":[...]). Kotlin drives the TOFU flow: probe first
+// when no pin is stored, persist the pin, then call ops with the pin.
+
+fn sftp_header(hk: &continuum_network::sftp::SftpHostKey) -> String {
+    serde_json::json!({
+        "pin": hk.pin,
+        "fingerprint": hk.fingerprint,
+    })
+    .to_string()
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge_nativeSftpProbe<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    host: JString<'local>,
+    port: jint,
+    user: JString<'local>,
+    pass: JString<'local>,
+) -> JString<'local> {
+    let host = read_string(&mut env, &host);
+    let user = read_string(&mut env, &user);
+    let pass = read_string(&mut env, &pass);
+    let json = guard(String::new(), || {
+        match continuum_network::sftp::probe(&host, port.max(0) as u16, &user, &pass) {
+            Ok(hk) if !hk.pin.is_empty() => sftp_header(&hk),
+            _ => String::new(),
+        }
+    });
+    out_string(&mut env, &json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge_nativeSftpList<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    host: JString<'local>,
+    port: jint,
+    user: JString<'local>,
+    pass: JString<'local>,
+    path: JString<'local>,
+    expected_pin: JString<'local>,
+) -> JString<'local> {
+    let host = read_string(&mut env, &host);
+    let user = read_string(&mut env, &user);
+    let pass = read_string(&mut env, &pass);
+    let path = read_string(&mut env, &path);
+    let pin = read_string(&mut env, &expected_pin);
+    let json = guard(String::new(), || {
+        match continuum_network::sftp::list(&host, port.max(0) as u16, &user, &pass, &path, &pin) {
+            Ok((entries, hk)) => serde_json::json!({
+                "pin": hk.pin,
+                "fingerprint": hk.fingerprint,
+                "entries": serde_json::to_value(&entries).unwrap_or(serde_json::Value::Null),
+            })
+            .to_string(),
+            Err(_) => String::new(),
+        }
+    });
+    out_string(&mut env, &json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge_nativeSftpDownload<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    host: JString<'local>,
+    port: jint,
+    user: JString<'local>,
+    pass: JString<'local>,
+    remote: JString<'local>,
+    dest: JString<'local>,
+    expected_pin: JString<'local>,
+) -> JString<'local> {
+    let host = read_string(&mut env, &host);
+    let user = read_string(&mut env, &user);
+    let pass = read_string(&mut env, &pass);
+    let remote = read_string(&mut env, &remote);
+    let dest = read_string(&mut env, &dest);
+    let pin = read_string(&mut env, &expected_pin);
+    let json = guard(String::new(), || {
+        match continuum_network::sftp::download(
+            &host,
+            port.max(0) as u16,
+            &user,
+            &pass,
+            &remote,
+            &dest,
+            &pin,
+        ) {
+            Ok(hk) => sftp_header(&hk),
+            Err(_) => String::new(),
+        }
+    });
+    out_string(&mut env, &json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge_nativeSftpUpload<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    host: JString<'local>,
+    port: jint,
+    user: JString<'local>,
+    pass: JString<'local>,
+    src: JString<'local>,
+    remote: JString<'local>,
+    expected_pin: JString<'local>,
+) -> JString<'local> {
+    let host = read_string(&mut env, &host);
+    let user = read_string(&mut env, &user);
+    let pass = read_string(&mut env, &pass);
+    let src = read_string(&mut env, &src);
+    let remote = read_string(&mut env, &remote);
+    let pin = read_string(&mut env, &expected_pin);
+    let json = guard(String::new(), || {
+        match continuum_network::sftp::upload(
+            &host,
+            port.max(0) as u16,
+            &user,
+            &pass,
+            &src,
+            &remote,
+            &pin,
+        ) {
+            Ok(hk) => sftp_header(&hk),
+            Err(_) => String::new(),
+        }
+    });
+    out_string(&mut env, &json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge_nativeSftpRemove<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    host: JString<'local>,
+    port: jint,
+    user: JString<'local>,
+    pass: JString<'local>,
+    path: JString<'local>,
+    is_dir: jboolean,
+    expected_pin: JString<'local>,
+) -> JString<'local> {
+    let host = read_string(&mut env, &host);
+    let user = read_string(&mut env, &user);
+    let pass = read_string(&mut env, &pass);
+    let path = read_string(&mut env, &path);
+    let pin = read_string(&mut env, &expected_pin);
+    let json = guard(String::new(), || {
+        match continuum_network::sftp::remove(
+            &host,
+            port.max(0) as u16,
+            &user,
+            &pass,
+            &path,
+            is_dir != 0,
+            &pin,
+        ) {
+            Ok(hk) => sftp_header(&hk),
+            Err(_) => String::new(),
+        }
+    });
+    out_string(&mut env, &json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge_nativeSftpMkdir<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    host: JString<'local>,
+    port: jint,
+    user: JString<'local>,
+    pass: JString<'local>,
+    path: JString<'local>,
+    expected_pin: JString<'local>,
+) -> JString<'local> {
+    let host = read_string(&mut env, &host);
+    let user = read_string(&mut env, &user);
+    let pass = read_string(&mut env, &pass);
+    let path = read_string(&mut env, &path);
+    let pin = read_string(&mut env, &expected_pin);
+    let json = guard(String::new(), || {
+        match continuum_network::sftp::make_dir(
+            &host,
+            port.max(0) as u16,
+            &user,
+            &pass,
+            &path,
+            &pin,
+        ) {
+            Ok(hk) => sftp_header(&hk),
+            Err(_) => String::new(),
+        }
+    });
+    out_string(&mut env, &json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge_nativeSftpRename<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    host: JString<'local>,
+    port: jint,
+    user: JString<'local>,
+    pass: JString<'local>,
+    from: JString<'local>,
+    to: JString<'local>,
+    expected_pin: JString<'local>,
+) -> JString<'local> {
+    let host = read_string(&mut env, &host);
+    let user = read_string(&mut env, &user);
+    let pass = read_string(&mut env, &pass);
+    let from = read_string(&mut env, &from);
+    let to = read_string(&mut env, &to);
+    let pin = read_string(&mut env, &expected_pin);
+    let json = guard(String::new(), || {
+        match continuum_network::sftp::rename(
+            &host,
+            port.max(0) as u16,
+            &user,
+            &pass,
+            &from,
+            &to,
+            &pin,
+        ) {
+            Ok(hk) => sftp_header(&hk),
+            Err(_) => String::new(),
+        }
+    });
+    out_string(&mut env, &json)
 }
 
 #[cfg(test)]
