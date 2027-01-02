@@ -61,6 +61,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -101,6 +102,7 @@ import com.troikoss.continuum_explorer.R
 import com.troikoss.continuum_explorer.managers.AutoSorter
 import com.troikoss.continuum_explorer.managers.RustBridge
 import com.troikoss.continuum_explorer.managers.RustOps
+import com.troikoss.continuum_explorer.managers.IndexManager
 import com.troikoss.continuum_explorer.model.UniversalFile
 import com.troikoss.continuum_explorer.utils.FileExplorerState
 import com.troikoss.continuum_explorer.utils.navigateTo
@@ -413,7 +415,6 @@ fun InstantSearchDialog(appState: FileExplorerState, onDismiss: () -> Unit) {
     val scope = rememberCoroutineScope()
     var query by remember { mutableStateOf("") }
     var hits by remember { mutableStateOf<List<RustOps.OpEvent.Hit>>(emptyList()) }
-    var indexing by remember { mutableStateOf(true) }
     var searching by remember { mutableStateOf(false) }
     var scanId by remember { mutableStateOf(0L) }
     var selectedIndex by remember { mutableStateOf(0) }
@@ -421,26 +422,14 @@ fun InstantSearchDialog(appState: FileExplorerState, onDismiss: () -> Unit) {
     val listState = rememberLazyListState()
     val focusRequester = remember { FocusRequester() }
 
-    DisposableEffect(Unit) {
-        onDispose { if (scanId != 0L) RustOps.close(scanId) }
-    }
-    val indexFile = remember(root, context) {
-        val digest = java.security.MessageDigest.getInstance("SHA-256")
-            .digest(root.toByteArray(Charsets.UTF_8))
-            .joinToString("") { "%02x".format(it) }
-            .take(16)
-        File(context.cacheDir, "dex-index-$digest.bin").absolutePath
-    }
+    // Index session owned by IndexManager (started at app launch, watcher
+    // alive for the app lifetime); ensure() opens one only for roots not
+    // yet indexed. Never close it here — that would kill the watcher.
+    val indexState by IndexManager.stateFlow(root).collectAsState()
+    val indexing = indexState is IndexManager.IndexState.Scanning ||
+        indexState is IndexManager.IndexState.Starting
     LaunchedEffect(root) {
-        val id = withContext(Dispatchers.IO) { RustOps.index(root, indexFile) }
-        scanId = id
-        if (id != 0L) {
-            RustOps.events(id).collect { ev ->
-                if (ev is RustOps.OpEvent.Done || ev is RustOps.OpEvent.Error) indexing = false
-            }
-        } else {
-            indexing = false
-        }
+        scanId = withContext(Dispatchers.IO) { IndexManager.ensure(context, root) }
     }
     LaunchedEffect(Unit) { focusRequester.requestFocus() }
 
@@ -500,7 +489,7 @@ fun InstantSearchDialog(appState: FileExplorerState, onDismiss: () -> Unit) {
         title = { Text(stringResource(R.string.dex_instant_search)) },
         text = {
             Column(modifier = Modifier.widthIn(min = 420.dp, max = 640.dp)) {
-                Text("Indexing: $root", style = MaterialTheme.typography.bodySmall)
+                Text(root, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Spacer(Modifier.height(8.dp))
                 OutlinedTextField(
                     value = query,
@@ -557,7 +546,11 @@ fun InstantSearchDialog(appState: FileExplorerState, onDismiss: () -> Unit) {
                     if (indexing) {
                         CircularProgressIndicator(Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text(stringResource(R.string.dex_indexing))
+                        val scanned = (indexState as? IndexManager.IndexState.Scanning)?.scannedFiles ?: 0L
+                        Text(
+                            if (scanned > 0) "${stringResource(R.string.dex_indexing)} · $scanned"
+                            else stringResource(R.string.dex_indexing)
+                        )
                     } else if (query.isNotBlank()) {
                         Text(
                             if (hits.size >= 500) "500+ results" else "${hits.size} results",

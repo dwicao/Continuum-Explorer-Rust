@@ -622,16 +622,24 @@ fn run_index(session: &Session, session_arc: &Arc<Session>, root: &str, file: &s
     let entries: Vec<ScanEntry> = match loaded {
         Some(entries) => entries,
         None => {
-            // First run (or stale root): full scan, then persist.
-            let mut collected: Vec<ScanEntry> = Vec::new();
+            // First run (or stale root): full scan, then persist. Entries
+            // land directly in the session slot as the walk finds them, so
+            // searches already work over the partial index while the first
+            // scan is still running.
             let p = Path::new(root);
             if p.is_file() {
                 if let Ok(md) = std::fs::metadata(p) {
-                    collected.push(entry_from_metadata(p, &md));
+                    let entry = entry_from_metadata(p, &md);
+                    if let Ok(mut slot) = session.entries.lock() {
+                        slot.push(entry);
+                    }
                 }
             } else if p.is_dir() {
+                let walk_session = session_arc.clone();
                 let ok = walk_into(&[root.to_string()], session, true, |e| {
-                    collected.push(e.clone());
+                    if let Ok(mut slot) = walk_session.entries.lock() {
+                        slot.push(e.clone());
+                    }
                     true
                 });
                 if !ok {
@@ -639,8 +647,13 @@ fn run_index(session: &Session, session_arc: &Arc<Session>, root: &str, file: &s
                     return;
                 }
             }
-            let _ = save_index_file(file, &root_norm, &collected);
-            collected
+            let snapshot: Vec<ScanEntry> = session
+                .entries
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            let _ = save_index_file(file, &root_norm, &snapshot);
+            snapshot
         }
     };
     let files = entries.iter().filter(|e| !e.is_dir).count() as u64;
@@ -2013,6 +2026,60 @@ mod tests {
         assert!(!qwins("ph*.gif", &photo, now));
         let note = qentry("note:todo.txt", "/sdcard/note:todo.txt", false, 1, now);
         assert!(qwins("note:todo", &note, now));
+    }
+
+    #[test]
+    fn index_search_sees_partial_entries_during_first_scan() {
+        // aaa_first.txt sits in the root (walked first); bulk/ holds enough
+        // files that the first scan is still running when we search.
+        let root = temp_root("indexpartial");
+        write_file(&root.join("aaa_first.txt"), b"x");
+        let bulk = root.join("bulk");
+        for i in 0..20_000 {
+            write_file(&bulk.join(format!("f{i:05}.txt")), b"");
+        }
+        let filedir = temp_root("indexpartial_file");
+        let file = filedir.join("index.bin");
+        let index = open_op(
+            &json!({"kind":"index","root":root.to_string_lossy(),"file":file.to_string_lossy()})
+                .to_string(),
+        );
+        assert_ne!(index, 0);
+
+        // Search repeatedly until a hit lands before the index finished:
+        // proves entries were visible mid-scan, not only after Done.
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let mut saw_partial_hit = false;
+        while std::time::Instant::now() < deadline {
+            let search = open_op(
+                &json!({"kind":"search","scanSession":index,"query":"aaa_first","mode":"everything","limit":5})
+                    .to_string(),
+            );
+            assert_ne!(search, 0);
+            let events = drain_until_finished(search, 15);
+            let hits = events
+                .iter()
+                .filter(|e| matches!(e, OpEvent::Hit { .. }))
+                .count();
+            let _ = close_op(search);
+            if hits > 0 && !is_finished(index) {
+                saw_partial_hit = true;
+                break;
+            }
+            if is_finished(index) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            saw_partial_hit,
+            "search never returned a hit while the first index scan was running"
+        );
+
+        let _ = drain_until_finished(index, 20);
+        assert!(close_op(index));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&filedir);
     }
 
 }

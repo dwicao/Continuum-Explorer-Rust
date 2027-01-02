@@ -31,6 +31,8 @@ import com.troikoss.continuum_explorer.model.*
 import com.troikoss.continuum_explorer.providers.StorageProviders
 import com.troikoss.continuum_explorer.model.StorageProvider
 import com.troikoss.continuum_explorer.providers.LocalProvider
+import com.troikoss.continuum_explorer.managers.RustOps
+import com.troikoss.continuum_explorer.managers.IndexManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -90,6 +92,10 @@ class FileExplorerState(
     // Loading state
     var isLoading by mutableStateOf(false)
     private var loadingJob: Job? = null
+
+    // Generation counter for live index searches (wave 7): results from a
+    // superseded keystroke are dropped instead of overwriting newer ones.
+    private var liveSearchGeneration = 0
 
     // A stable key that only updates once the files for a directory have actually loaded.
     var loadedPathKey by mutableStateOf("initial")
@@ -532,6 +538,101 @@ class FileExplorerState(
             clearSearch()
         }
         return triggerLoad(forceRefresh = true)
+    }
+
+
+    /**
+     * Live search entry point, called from TopBar on every keystroke
+     * (wave 7) — no Enter/submit step. Plain local folders search the
+     * persistent Rust index (Everything-style, results stream in);
+     * archives/SAF/network/virtual libraries keep the [performSearch]
+     * folder walk, now likewise triggered live. Blank query exits
+     * search mode and reloads the folder.
+     */
+    fun onSearchQueryChanged(query: String, subfolders: Boolean) {
+        if (query.isBlank()) {
+            liveSearchGeneration++
+            if (isSearchMode) {
+                loadingJob?.cancel()
+                clearSearch()
+                triggerLoad()
+            }
+            return
+        }
+        lastSearchQuery = query
+        lastSearchSubfolders = subfolders
+        val root = indexRootForCurrentPath()
+        if (root == null) {
+            performSearch(query, subfolders)
+            return
+        }
+        val effective = buildLiveSearchQuery(query, subfolders, currentPath?.absolutePath)
+        val showHidden = SettingsManager.showHiddenFiles.value
+        val generation = ++liveSearchGeneration
+        loadingJob?.cancel()
+        loadingJob = scope.launch {
+            val sessionId = withContext(Dispatchers.IO) { IndexManager.ensure(context, root) }
+            if (generation != liveSearchGeneration) return@launch
+            if (sessionId == 0L) {
+                performSearch(query, subfolders)
+                return@launch
+            }
+            val sid = withContext(Dispatchers.IO) {
+                RustOps.search(sessionId, effective, "everything", 1000)
+            }
+            if (generation != liveSearchGeneration) {
+                if (sid != 0L) RustOps.close(sid)
+                return@launch
+            }
+            if (sid == 0L) {
+                performSearch(query, subfolders)
+                return@launch
+            }
+            suspend fun publish(items: List<UniversalFile>, loading: Boolean) {
+                val snapshot = items.filter { showHidden || !it.name.startsWith(".") }
+                withContext(Dispatchers.Main) {
+                    if (generation != liveSearchGeneration) return@withContext
+                    isSearchMode = true
+                    files = snapshot
+                    selectionManager.allFiles = snapshot
+                    isLoading = loading
+                    loadedPathKey = context.getString(R.string.msg_search_results)
+                }
+            }
+            try {
+                val hits = mutableListOf<UniversalFile>()
+                RustOps.events(sid).collect { ev ->
+                    when (ev) {
+                        is RustOps.OpEvent.Hit -> {
+                            hits.add(hitToUniversalFile(ev))
+                            if (generation == liveSearchGeneration) publish(hits, loading = false)
+                        }
+                        is RustOps.OpEvent.Done, is RustOps.OpEvent.Error -> {
+                            if (generation == liveSearchGeneration) publish(hits, loading = false)
+                        }
+                        else -> Unit
+                    }
+                }
+            } finally {
+                RustOps.close(sid)
+            }
+        }
+    }
+
+    /** Index root covering the current folder, or null in contexts the index cannot serve. */
+    private fun indexRootForCurrentPath(): String? {
+        if (currentArchiveFile != null || currentArchiveUri != null) return null
+        if (currentSafUri != null || currentNetworkProvider != null) return null
+        if (libraryItem != LibraryItem.InternalStorage &&
+            libraryItem != LibraryItem.None &&
+            libraryItem != LibraryItem.Home
+        ) return null
+        val path = currentPath?.absolutePath ?: return null
+        val primary = IndexManager.primaryRootPath()
+        if (path == primary || path.startsWith("$primary/")) return primary
+        val root = storageRoot.absolutePath
+        if (path == root || path.startsWith("$root/")) return root
+        return null
     }
 
     fun performSearch(query: String, searchSubfolders: Boolean) {
@@ -1172,3 +1273,74 @@ class FileExplorerState(
         }
     }
 }
+
+/** Legacy SearchManager `kind:` term -> equivalent Everything term. */
+internal fun kindToEverythingTerm(kind: String): String = when (kind) {
+    "folder" -> "type:folder"
+    "archive" -> "ext:zip,rar,7z,tar,gz,bz2"
+    "document" -> "ext:pdf,doc,docx,xls,xlsx,ppt,pptx,txt"
+    "image" -> "ext:jpg,jpeg,png,gif,webp,bmp,svg,heic,heif,avif,tif,tiff,ico,dng,cr2,nef,arw"
+    "video" -> "ext:mp4,mkv,avi,mov,webm,3gp,m4v,wmv,flv,ts,mpg,mpeg"
+    "audio" -> "ext:mp3,wav,ogg,flac,aac,m4a,opus,wma,aiff"
+    "text" -> "ext:txt,md,log,rst,csv"
+    else -> "kind:$kind"
+}
+
+/**
+ * Translate a legacy TopBar query (SearchManager syntax: infix AND/OR/NOT,
+ * `kind:<k>` terms, quoted phrases) into Everything syntax for the Rust
+ * index query engine. Mixed `a OR b c` precedence differs from the legacy
+ * left-associative parse by design (Everything groups win), matching what
+ * the TopBar options menu inserts in practice.
+ */
+internal fun toEverythingQuery(query: String): String {
+    val tokens = mutableListOf<String>()
+    val matcher = java.util.regex.Pattern.compile("\"([^\"]*)\"|(\\S+)").matcher(query)
+    while (matcher.find()) {
+        tokens.add(if (matcher.group(1) != null) "\"${matcher.group(1)}\"" else matcher.group(2))
+    }
+    val out = mutableListOf<String>()
+    var negateNext = false
+    fun emit(term: String) {
+        out.add(if (negateNext) "!$term" else term)
+        negateNext = false
+    }
+    for (token in tokens) {
+        when {
+            token.equals("AND", ignoreCase = true) -> Unit // Everything AND is implicit
+            token.equals("OR", ignoreCase = true) -> {
+                if (out.isNotEmpty()) out.add("|")
+                negateNext = false
+            }
+            token.equals("NOT", ignoreCase = true) -> negateNext = true
+            token.lowercase().startsWith("kind:") ->
+                emit(kindToEverythingTerm(token.substring(5).lowercase()))
+            else -> emit(token)
+        }
+    }
+    val cleaned = out.filterIndexed { i, t ->
+        t != "|" || (i > 0 && i < out.lastIndex && out[i - 1] != "|")
+    }
+    return cleaned.joinToString(" ")
+}
+
+/**
+ * Effective index query for live TopBar search: translated legacy syntax,
+ * scoped to the current folder with `path:` unless subfolders are on
+ * (the default, which makes TopBar search global like Everything).
+ */
+internal fun buildLiveSearchQuery(query: String, subfolders: Boolean, folderPath: String?): String {
+    val translated = toEverythingQuery(query)
+    if (subfolders || folderPath.isNullOrBlank() || translated.isBlank()) return translated
+    return "$translated path:\"$folderPath\""
+}
+
+/** Map a Rust index hit onto the item model the file list already renders. */
+internal fun hitToUniversalFile(hit: RustOps.OpEvent.Hit): UniversalFile = UniversalFile(
+    name = hit.name,
+    isDirectory = hit.isDir,
+    lastModified = hit.mtimeMs,
+    length = hit.size,
+    provider = LocalProvider,
+    providerId = hit.path,
+)

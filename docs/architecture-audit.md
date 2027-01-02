@@ -99,6 +99,14 @@ CI on the release `.so`).
    ↑/↓+Enter keyboard navigation. The main TopBar search box re-runs live
    (300 ms debounce) once a search has been submitted. Substring/fuzzy modes
    remain for other callers.
+   Wave 7: indexing is app-lifetime — `IndexManager` starts the primary-root
+   session from `MainApplication.onCreate` (persisted index loads instantly,
+   first scan streams `Progress`, inotify watcher stays alive because the
+   dialog no longer closes the session) and surfaces state to a TopBar chip.
+   The TopBar search box is live from the first keystroke against the same
+   index in plain local folders (legacy AND/OR/NOT/`kind:` syntax translated
+   to Everything syntax, subfolders toggle becomes the `path:` scope), with
+   the `SearchManager` walk as fallback for archives/SAF/network/virtual.
    scan. **Content search** — line grep with snippets (`ContentSearchDialog`).
 2. **Disk analyzer** — scan + slice-treemap canvas with drill-down and
    delete-from-graph (`DiskAnalyzerDialog`).

@@ -1,11 +1,11 @@
 {
   "versionName": "10.1",
-  "versionCode": 57,
-  "tag": "v10.1-rust5",
-  "apkUrl": "https://github.com/dwicao/Continuum-Explorer-Rust/releases/download/v10.1-rust5/continuum-explorer-10.1-arm64-v8a-aosp-testkey-signed.apk",
-  "sha256": "027b9741a2b284dbbeb59ba46882a2cb1d3882850d23dcd6b6b520cf3d53c395",
-  "size": 19960594,
-  "releaseNotes": "Wave 5: updater diagnostics, persistent index, Rust SMB, download IPC client, UI parity, installed apps + archive write. Wave 6 (versionCode 58 / v10.1-rust6) adds Everything-style live instant search.",
+  "versionCode": 58,
+  "tag": "v10.1-rust6",
+  "apkUrl": "https://github.com/dwicao/Continuum-Explorer-Rust/releases/download/v10.1-rust6/continuum-explorer-10.1-arm64-v8a-aosp-testkey-signed.apk",
+  "sha256": "3a5f25e2214a9f0db64b6dac5688538e011eec2503fb11a55e4b56c12ea38ada",
+  "size": 20022034,
+  "releaseNotes": "Wave 6: Everything-style live instant search. Wave 7 (versionCode 59 / v10.1-rust7) adds automatic background indexing with a status chip, and live-from-first-keystroke TopBar search over the same index.",
   "publishedAt": "2027-01-02",
   "minVersionCode": 0
 }

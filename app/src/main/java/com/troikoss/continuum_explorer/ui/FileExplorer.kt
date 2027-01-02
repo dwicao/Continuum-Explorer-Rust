@@ -418,6 +418,7 @@ fun FileExplorer(
                                 appState = appState,
                                 hideNavButtons = hideTopNav,
                                 hideSearchButton = hideTopNav,
+                                onOpenInstantSearch = { dexDialog = DexDialog.InstantSearch },
                                 hideMenuButton = hideTopNav
                             )
                         }
@@ -588,7 +589,8 @@ private fun ExplorerTopBar(
     appState: FileExplorerState,
     hideNavButtons: Boolean = false,
     hideSearchButton: Boolean = false,
-    hideMenuButton: Boolean = false
+    hideMenuButton: Boolean = false,
+    onOpenInstantSearch: () -> Unit = {}
 ) {
     val appearance = appState.getUIAppearance()
     val themeTop = SettingsManager.themeTop.value
@@ -614,7 +616,8 @@ private fun ExplorerTopBar(
             hideNavButtons = hideNavButtons,
             hideSearchButton = hideSearchButton,
             hideMenuButton = hideMenuButton,
-            contentWindowInsets = topInsets
+            contentWindowInsets = topInsets,
+            onOpenInstantSearch = onOpenInstantSearch
         )
 
         if (SettingsManager.isCommandBarVisible.value) {

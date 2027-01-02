@@ -31,9 +31,14 @@ import androidx.compose.material.icons.automirrored.filled.NoteAdd
 import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.*
+import androidx.compose.foundation.background
+import androidx.compose.ui.draw.clip
+import androidx.compose.foundation.layout.width
+import androidx.compose.ui.Alignment
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -64,6 +69,7 @@ import com.troikoss.continuum_explorer.managers.CleanupManager
 import com.troikoss.continuum_explorer.managers.DetailsMode
 import com.troikoss.continuum_explorer.managers.MusicMetadataManager
 import com.troikoss.continuum_explorer.managers.SettingsManager
+import com.troikoss.continuum_explorer.managers.IndexManager
 import com.troikoss.continuum_explorer.ui.theme.LocalExtendedColors
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -94,7 +100,8 @@ fun TopBar(
     hideNavButtons: Boolean = false,
     hideSearchButton: Boolean = false,
     hideMenuButton: Boolean = false,
-    contentWindowInsets: WindowInsets = WindowInsets(0, 0, 0, 0)
+    contentWindowInsets: WindowInsets = WindowInsets(0, 0, 0, 0),
+    onOpenInstantSearch: () -> Unit = {}
 ) {
 
     val context = LocalContext.current
@@ -111,21 +118,19 @@ fun TopBar(
     var searchOptionsMenuExpanded by remember { mutableStateOf(false) }
     var searchSubfolders by remember { mutableStateOf(SettingsManager.searchSubfolders.value) }
 
-    // Live re-search while typing, but only after the first explicit
-    // submit put us in search mode (avoids re-walking the folder on the
-    // very first keystrokes of a brand-new search). The initial
-    // composition is skipped so a restored search-mode state with an
-    // empty field does not immediately tear the search down.
+    // Live search on every keystroke (wave 7): no Enter/submit step.
+    // Debounced here; FileExplorerState.onSearchQueryChanged routes to
+    // the Rust index in plain local folders and to the folder-walk
+    // fallback elsewhere. Initial composition is skipped so a restored
+    // search-mode state with an empty field is not torn down instantly.
     var liveSearchKey by remember { mutableStateOf(searchQuery.text to searchSubfolders) }
     LaunchedEffect(searchQuery.text, searchSubfolders) {
         val key = searchQuery.text to searchSubfolders
         if (key == liveSearchKey) return@LaunchedEffect
         liveSearchKey = key
-        if (appState.isSearchMode) {
-            delay(300)
-            if (appState.isSearchMode && (searchQuery.text to searchSubfolders) == key) {
-                appState.performSearch(searchQuery.text, searchSubfolders)
-            }
+        delay(150)
+        if ((searchQuery.text to searchSubfolders) == key) {
+            appState.onSearchQueryChanged(searchQuery.text, searchSubfolders)
         }
     }
     var searchKindMenuExpanded by remember { mutableStateOf(false) }
@@ -329,7 +334,7 @@ fun TopBar(
                                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                                 keyboardActions = KeyboardActions(
                                     onSearch = {
-                                        appState.performSearch(searchQuery.text, searchSubfolders)
+                                        appState.onSearchQueryChanged(searchQuery.text, searchSubfolders)
                                     }
                                 ),
                                 decorationBox = { innerTextField ->
@@ -875,6 +880,8 @@ fun TopBar(
                     }
                 }
 
+            IndexStatusChip(onOpenInstantSearch = onOpenInstantSearch)
+
             if (!hideSearchButton) {
                 SearchButton(appState = appState, searchQuery = searchQuery, searchSubfolders = searchSubfolders)
             }
@@ -1314,7 +1321,7 @@ fun SearchButton(
 ) {
     IconButton(onClick = {
         if (appState.isSearchUIActive) {
-            appState.performSearch(searchQuery.text, searchSubfolders)
+            appState.onSearchQueryChanged(searchQuery.text, searchSubfolders)
         } else {
             appState.isSearchUIActive = true
             appState.isAddressBarActive = false
@@ -1506,6 +1513,53 @@ fun NavigationControls(
                     )
                 }
             }
+        }
+    }
+}
+
+/**
+ * Background-index status pill (wave 7): spinner + scanned count while
+ * the first Rust index scan runs, check + indexed-file count when ready,
+ * hidden when the engine is unavailable. Tapping opens Instant Search.
+ */
+@Composable
+private fun IndexStatusChip(onOpenInstantSearch: () -> Unit) {
+    val state by IndexManager.stateFlow().collectAsState()
+    val scanning = state as? IndexManager.IndexState.Scanning
+    val ready = state as? IndexManager.IndexState.Ready
+    if (state is IndexManager.IndexState.Failed) return
+    Row(
+        modifier = Modifier
+            .padding(horizontal = 4.dp)
+            .clip(RoundedCornerShape(50))
+            .background(MaterialTheme.colorScheme.secondaryContainer)
+            .clickable { onOpenInstantSearch() }
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (scanning != null || state is IndexManager.IndexState.Starting) {
+            CircularProgressIndicator(Modifier.size(12.dp), strokeWidth = 2.dp)
+            Spacer(Modifier.width(4.dp))
+            Text(
+                if (scanning != null && scanning.scannedFiles > 0) "${scanning.scannedFiles}" else "Index",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                maxLines = 1,
+            )
+        } else if (ready != null) {
+            Icon(
+                Icons.Default.Check,
+                contentDescription = null,
+                modifier = Modifier.size(12.dp),
+                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+            )
+            Spacer(Modifier.width(4.dp))
+            Text(
+                "${ready.files}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                maxLines = 1,
+            )
         }
     }
 }
