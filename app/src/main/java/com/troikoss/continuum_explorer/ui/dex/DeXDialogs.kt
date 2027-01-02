@@ -126,6 +126,7 @@ enum class DexDialog {
     CommandPalette,
     DownloadHub,
     AutoSorter,
+    AddToArchive,
 }
 
 class CopyTask(
@@ -169,9 +170,11 @@ class CopyTask(
                         status = "Done"
                         speedBytesPerSec = 0
                         etaSeconds = null
+                        RustOps.close(sessionId)
                     }
                     is RustOps.OpEvent.Error -> {
                         status = "Error: ${ev.message}"
+                        RustOps.close(sessionId)
                     }
                     else -> Unit
                 }
@@ -206,6 +209,41 @@ object TransferCenter {
         tasks.add(0, task)
         task.start()
         return task
+    }
+}
+
+/**
+ * Activity-level key fallback bus (wave 5): registered by FileExplorer,
+ * invoked from MainActivity.dispatchKeyEvent BEFORE Compose sees the
+ * event, so Ctrl+P/Ctrl+Shift+P/Ctrl+Shift+V work regardless of which
+ * Compose node holds focus (DeX hardware keyboards). Ctrl combos only —
+ * Space stays in Compose where text fields can claim it first.
+ */
+object DexKeyBus {
+    var handler: ((android.view.KeyEvent) -> Boolean)? = null
+
+    fun handleCtrlKeys(
+        event: android.view.KeyEvent,
+        openDialog: (DexDialog) -> Unit,
+        toggleDualPane: () -> Unit,
+    ): Boolean {
+        if (event.action != android.view.KeyEvent.ACTION_DOWN) return false
+        val ctrl = event.metaState and android.view.KeyEvent.META_CTRL_MASK != 0
+        if (!ctrl) return false
+        val shift = event.metaState and android.view.KeyEvent.META_SHIFT_MASK != 0
+        return when (event.keyCode) {
+            android.view.KeyEvent.KEYCODE_P -> {
+                openDialog(if (shift) DexDialog.CommandPalette else DexDialog.InstantSearch)
+                true
+            }
+            android.view.KeyEvent.KEYCODE_V -> {
+                if (shift) {
+                    toggleDualPane()
+                    true
+                } else false
+            }
+            else -> false
+        }
     }
 }
 
@@ -293,8 +331,15 @@ fun InstantSearchDialog(appState: FileExplorerState, onDismiss: () -> Unit) {
     DisposableEffect(Unit) {
         onDispose { if (scanId != 0L) RustOps.close(scanId) }
     }
+    val indexFile = remember(root, context) {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(root.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+            .take(16)
+        File(context.cacheDir, "dex-index-$digest.bin").absolutePath
+    }
     LaunchedEffect(root) {
-        val id = withContext(Dispatchers.IO) { RustOps.scan(listOf(root)) }
+        val id = withContext(Dispatchers.IO) { RustOps.index(root, indexFile) }
         scanId = id
         if (id != 0L) {
             RustOps.events(id).collect { ev ->
@@ -596,6 +641,33 @@ fun DuplicateFinderDialog(appState: FileExplorerState, onDismiss: () -> Unit) {
     var wasted by remember { mutableStateOf(0L) }
     val selectedLosers = remember { mutableStateMapOf<String, Boolean>() }
     var confirmDelete by remember { mutableStateOf(false) }
+    var keepRule by remember { mutableStateOf("first") }
+    var preferredFolder by remember { mutableStateOf("") }
+    var ruleMenuOpen by remember { mutableStateOf(false) }
+
+    fun applyKeepRule(rule: String = keepRule, folder: String = preferredFolder) {
+        val snapshot = groups
+        if (snapshot.isEmpty()) return
+        scope.launch {
+            val mtimes = withContext(Dispatchers.IO) {
+                snapshot.flatMap { it.files }.associateWith { path ->
+                    runCatching { File(path).lastModified() }.getOrDefault(0L)
+                }
+            }
+            selectedLosers.clear()
+            for (group in snapshot) {
+                val keeper = when (rule) {
+                    "newest" -> group.files.maxByOrNull { mtimes[it] ?: 0L }
+                    "oldest" -> group.files.minByOrNull { mtimes[it] ?: 0L }
+                    "shortest" -> group.files.minByOrNull { it.length }
+                    "longest" -> group.files.maxByOrNull { it.length }
+                    "folder" -> group.files.firstOrNull { it.contains(folder, ignoreCase = true) }
+                    else -> group.files.firstOrNull()
+                } ?: group.files.firstOrNull()
+                for (f in group.files) selectedLosers[f] = f != keeper
+            }
+        }
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -654,6 +726,35 @@ fun DuplicateFinderDialog(appState: FileExplorerState, onDismiss: () -> Unit) {
                     stringResource(R.string.dex_dupes_summary, groups.size, appState.formatSize(wasted)),
                     style = MaterialTheme.typography.bodySmall,
                 )
+                if (groups.isNotEmpty()) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(stringResource(R.string.dex_keep_rule), style = MaterialTheme.typography.bodySmall)
+                        Spacer(Modifier.width(8.dp))
+                        Box {
+                            OutlinedButton(onClick = { ruleMenuOpen = true }) { Text(keepRule) }
+                            DropdownMenu(expanded = ruleMenuOpen, onDismissRequest = { ruleMenuOpen = false }) {
+                                listOf("first", "newest", "oldest", "shortest", "longest", "folder").forEach { rule ->
+                                    DropdownMenuItem(text = { Text(rule) }, onClick = {
+                                        keepRule = rule
+                                        ruleMenuOpen = false
+                                    })
+                                }
+                            }
+                        }
+                        if (keepRule == "folder") {
+                            Spacer(Modifier.width(8.dp))
+                            OutlinedTextField(
+                                preferredFolder, { preferredFolder = it },
+                                label = { Text(stringResource(R.string.dex_preferred_folder)) },
+                                singleLine = true, modifier = Modifier.weight(1f),
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        OutlinedButton(onClick = { applyKeepRule() }) {
+                            Text(stringResource(R.string.dex_apply_rule))
+                        }
+                    }
+                }
                 LazyColumn(modifier = Modifier.height(300.dp)) {
                     items(groups, key = { it.files.first() }) { group ->
                         Column(modifier = Modifier.padding(vertical = 6.dp)) {
@@ -859,6 +960,135 @@ private fun isTextPreview(name: String): Boolean {
 
 private fun isImageName(name: String): Boolean =
     name.substringAfterLast('.', "").lowercase() in setOf("jpg", "jpeg", "png", "gif", "webp", "bmp", "heic", "heif")
+
+@Composable
+fun InstalledAppActions(file: UniversalFile) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var app by remember(file) {
+        mutableStateOf<com.troikoss.continuum_explorer.managers.InstalledAppsManager.InstalledApp?>(null)
+    }
+    LaunchedEffect(file) {
+        app = withContext(Dispatchers.IO) {
+            com.troikoss.continuum_explorer.managers.InstalledAppsManager.resolveApp(context, file)
+        }
+    }
+    val resolved = app ?: return
+    Column {
+        Text(
+            stringResource(R.string.dex_apk_version, resolved.versionName, resolved.versionCode),
+            style = MaterialTheme.typography.bodySmall,
+        )
+        Text(
+            stringResource(R.string.dex_apk_package, resolved.packageName),
+            style = MaterialTheme.typography.bodySmall,
+        )
+        Spacer(Modifier.height(6.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = {
+                scope.launch {
+                    val destDir = File(
+                        Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                        "ExtractedApps",
+                    )
+                    val extracted = withContext(Dispatchers.IO) {
+                        com.troikoss.continuum_explorer.managers.InstalledAppsManager.extractApk(
+                            context, resolved.packageName, destDir,
+                        )
+                    }
+                    Toast.makeText(
+                        context,
+                        if (extracted != null) {
+                            context.getString(R.string.dex_apk_extracted, extracted)
+                        } else {
+                            context.getString(R.string.dex_apk_extract_failed)
+                        },
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+            }) { Text(stringResource(R.string.dex_extract_apk)) }
+            OutlinedButton(onClick = {
+                val intent = context.packageManager.getLaunchIntentForPackage(resolved.packageName)
+                if (intent != null) {
+                    runCatching { context.startActivity(intent) }
+                }
+            }) { Text(stringResource(R.string.dex_open_app)) }
+            OutlinedButton(onClick = {
+                runCatching {
+                    context.startActivity(
+                        Intent(Intent.ACTION_DELETE, Uri.parse("package:${resolved.packageName}")).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                    )
+                }
+            }) { Text(stringResource(R.string.dex_uninstall_app)) }
+        }
+    }
+}
+
+@Composable
+fun AddToArchiveDialog(appState: FileExplorerState, onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var archivePath by remember {
+        mutableStateOf(File(currentRootPath(appState), "archive.zip").absolutePath)
+    }
+    var status by remember { mutableStateOf("") }
+    val targets = remember {
+        appState.selectionManager.selectedItems.mapNotNull { it.fileRef }.filter { it.isFile }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.dex_add_to_archive)) },
+        text = {
+            Column(modifier = Modifier.widthIn(min = 420.dp, max = 600.dp)) {
+                Text(
+                    targets.joinToString("\n") { it.name },
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 6,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    archivePath, { archivePath = it },
+                    label = { Text(stringResource(R.string.dex_archive_path)) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Text(
+                    stringResource(R.string.dex_archive_path_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                if (status.isNotBlank()) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(status, style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = targets.isNotEmpty(),
+                onClick = {
+                    scope.launch {
+                        status = "Adding..."
+                        val ok = withContext(Dispatchers.IO) {
+                            com.troikoss.continuum_explorer.utils.ZipUtils.addToArchive(
+                                context, File(archivePath), targets,
+                            )
+                        }
+                        status = if (ok) "Done: $archivePath" else "Failed to update archive"
+                        if (ok) {
+                            Toast.makeText(context, status, Toast.LENGTH_LONG).show()
+                            onDismiss()
+                        }
+                    }
+                },
+            ) { Text(stringResource(R.string.dex_add_to_archive)) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.dex_close)) } },
+    )
+}
 
 @Composable
 fun QuickLookDialog(appState: FileExplorerState, onDismiss: () -> Unit) {
@@ -1169,23 +1399,62 @@ fun FolderDiffDialog(appState: FileExplorerState, onDismiss: () -> Unit) {
     var running by remember { mutableStateOf(false) }
     var result by remember { mutableStateOf<org.json.JSONObject?>(null) }
     var status by remember { mutableStateOf("") }
+    var sizes by remember { mutableStateOf<Map<String, Long>>(emptyMap()) }
 
     fun relList(key: String): List<String> {
         val arr = result?.optJSONArray(key) ?: return emptyList()
         return List(arr.length()) { arr.optString(it) }
     }
 
-    fun mirror(fromLeft: Boolean) {
-        val srcRoot = if (fromLeft) left else right
-        val dstRoot = if (fromLeft) right else left
-        val files = (relList("new") + relList("modified")).filter { rel ->
-            val p = File(srcRoot, rel)
-            p.isFile
+    // Side-by-side rows: union of every relative path, with its status.
+    data class DiffRow(val rel: String, val kind: String, val leftSize: Long, val rightSize: Long)
+    val rows = remember(result, sizes) {
+        val res = result
+        if (res == null) {
+            emptyList()
+        } else {
+            fun arr(key: String): List<String> {
+                val a = res.optJSONArray(key) ?: return emptyList()
+                return List(a.length()) { a.optString(it) }
+            }
+            val byRel = sortedMapOf<String, String>()
+            arr("same").forEach { byRel[it] = "same" }
+            arr("modified").forEach { byRel[it] = "modified" }
+            arr("new").forEach { byRel[it] = "new" }
+            arr("missing").forEach { byRel[it] = "missing" }
+            byRel.entries.map { (rel, kind) ->
+                DiffRow(
+                    rel = rel,
+                    kind = kind,
+                    leftSize = sizes["L:$rel"] ?: -1L,
+                    rightSize = sizes["R:$rel"] ?: -1L,
+                )
+            }
         }
+    }
+
+    LaunchedEffect(result) {
+        val res = result ?: return@LaunchedEffect
+        val allRels = listOf("same", "modified", "new", "missing").flatMap { key ->
+            val a = res.optJSONArray(key) ?: return@flatMap emptyList()
+            List(a.length()) { a.optString(it) }
+        }
+        if (allRels.isEmpty()) return@LaunchedEffect
+        sizes = withContext(Dispatchers.IO) {
+            val map = HashMap<String, Long>()
+            for (rel in allRels) {
+                map["L:$rel"] = File(left, rel).let { if (it.isFile) it.length() else -1L }
+                map["R:$rel"] = File(right, rel).let { if (it.isFile) it.length() else -1L }
+            }
+            map
+        }
+    }
+
+    fun copyChain(files: List<String>, srcRoot: String, dstRoot: String, done: () -> Unit) {
         var i = 0
         fun next() {
             if (i >= files.size) {
-                status = "Mirrored ${files.size} files"
+                done()
                 return
             }
             val rel = files[i++]
@@ -1205,15 +1474,41 @@ fun FolderDiffDialog(appState: FileExplorerState, onDismiss: () -> Unit) {
                 }
             }
         }
-        status = "Mirroring..."
         next()
+    }
+
+    fun existingFiles(rels: List<String>, root: String): List<String> =
+        rels.filter { File(root, it).isFile }
+
+    fun mirror(fromLeft: Boolean) {
+        // left->right copies files only in left ("missing") + modified;
+        // right->left copies files only in right ("new") + modified.
+        val rels = if (fromLeft) relList("missing") + relList("modified") else relList("new") + relList("modified")
+        val srcRoot = if (fromLeft) left else right
+        val dstRoot = if (fromLeft) right else left
+        val files = existingFiles(rels, srcRoot)
+        status = "Mirroring ${files.size} files..."
+        copyChain(files, srcRoot, dstRoot) {
+            status = "Mirrored ${files.size} files"
+        }
+    }
+
+    fun twoWaySync() {
+        val toRight = existingFiles(relList("missing") + relList("modified"), left)
+        val toLeft = existingFiles(relList("new") + relList("modified"), right)
+        status = "Two-way sync: ${toRight.size + toLeft.size} files..."
+        copyChain(toRight, left, right) {
+            copyChain(toLeft, right, left) {
+                status = "Two-way sync complete (${toRight.size} -> right, ${toLeft.size} -> left)"
+            }
+        }
     }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.dex_diff)) },
         text = {
-            Column(modifier = Modifier.widthIn(min = 480.dp, max = 700.dp)) {
+            Column(modifier = Modifier.widthIn(min = 480.dp, max = 720.dp)) {
                 OutlinedTextField(left, { left = it }, label = { Text(stringResource(R.string.dex_left)) }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 Spacer(Modifier.height(8.dp))
                 OutlinedTextField(right, { right = it }, label = { Text(stringResource(R.string.dex_right)) }, singleLine = true, modifier = Modifier.fillMaxWidth())
@@ -1245,15 +1540,57 @@ fun FolderDiffDialog(appState: FileExplorerState, onDismiss: () -> Unit) {
                 }
                 if (running) LinearProgressIndicator(Modifier.fillMaxWidth())
                 if (status.isNotBlank()) Text(status, style = MaterialTheme.typography.bodySmall)
-                LazyColumn(modifier = Modifier.height(260.dp)) {
-                    item {
-                        Text(stringResource(R.string.dex_diff_new, relList("new").size), fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold)
-                        relList("new").take(40).forEach { Text("+ $it", style = MaterialTheme.typography.bodySmall) }
-                        Text(stringResource(R.string.dex_diff_modified, relList("modified").size), fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold)
-                        relList("modified").take(40).forEach { Text("~ $it", style = MaterialTheme.typography.bodySmall) }
-                        Text(stringResource(R.string.dex_diff_missing, relList("missing").size), fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold)
-                        relList("missing").take(40).forEach { Text("- $it", style = MaterialTheme.typography.bodySmall) }
+                Row(modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) {
+                    Text(stringResource(R.string.dex_diff_left_col), modifier = Modifier.weight(1f), fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold)
+                    Text("  ", style = MaterialTheme.typography.bodySmall)
+                    Text(stringResource(R.string.dex_diff_right_col), modifier = Modifier.weight(1f), fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold)
+                }
+                LazyColumn(modifier = Modifier.height(280.dp)) {
+                    items(rows, key = { it.rel }) { row ->
+                        Row(modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(File(row.rel).name, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(
+                                    if (row.leftSize >= 0) appState.formatSize(row.leftSize) else "-",
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                            }
+                            Text(
+                                when (row.kind) {
+                                    "same" -> "="
+                                    "modified" -> "~"
+                                    "new" -> "R"
+                                    else -> "L"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    if (row.kind == "missing") "-" else File(row.rel).name,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    if (row.rightSize >= 0) appState.formatSize(row.rightSize) else "-",
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                            }
+                        }
+                        HorizontalDivider()
                     }
+                }
+                if (result != null) {
+                    Text(
+                        stringResource(
+                            R.string.dex_diff_summary,
+                            relList("same").size,
+                            relList("modified").size,
+                            relList("new").size,
+                            relList("missing").size,
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                    )
                 }
             }
         },
@@ -1261,6 +1598,7 @@ fun FolderDiffDialog(appState: FileExplorerState, onDismiss: () -> Unit) {
             Row {
                 TextButton(enabled = result != null, onClick = { mirror(true) }) { Text(stringResource(R.string.dex_mirror_right)) }
                 TextButton(enabled = result != null, onClick = { mirror(false) }) { Text(stringResource(R.string.dex_mirror_left)) }
+                TextButton(enabled = result != null, onClick = { twoWaySync() }) { Text(stringResource(R.string.dex_diff_two_way)) }
             }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.dex_close)) } },
@@ -1392,6 +1730,8 @@ fun CommandPaletteDialog(
             DexCommand("Toggle Dual Pane", "Ctrl+Shift+V") { onToggleDualPane() },
             DexCommand("Download Hub", "") { onDialog(DexDialog.DownloadHub) },
             DexCommand("Auto-Sorter Rules", "") { onDialog(DexDialog.AutoSorter) },
+            DexCommand("Add selected to archive", "") { onDialog(DexDialog.AddToArchive) },
+            DexCommand("Installed apps", "") { appState.navigateTo(null, null, libraryItem = com.troikoss.continuum_explorer.model.LibraryItem.InstalledApps) },
             DexCommand("Go to Downloads", "") {
                 val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
                 if (!dir.exists()) dir.mkdirs()
@@ -1487,8 +1827,24 @@ fun CommandPaletteDialog(
 @Composable
 fun DownloadHubDialog(appState: FileExplorerState, onDismiss: () -> Unit) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var entries by remember { mutableStateOf<List<Triple<String, String, String>>>(emptyList()) }
+    var remoteJobs by remember { mutableStateOf<List<com.troikoss.continuum_explorer.managers.DownloadIpc.RemoteJob>>(emptyList()) }
+    var origins by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     var localFiles by remember { mutableStateOf<List<UniversalFile>>(emptyList()) }
+
+    // Live browser jobs (IPC client): poll while the hub is open; an
+    // absent provider simply yields an empty list.
+    LaunchedEffect(Unit) {
+        while (true) {
+            val jobs = withContext(Dispatchers.IO) {
+                com.troikoss.continuum_explorer.managers.DownloadIpc.queryJobs(context)
+            }
+            remoteJobs = jobs
+            origins = jobs.associate { it.filename to it.originUrl }
+            delay(1500)
+        }
+    }
 
     LaunchedEffect(Unit) {
         entries = withContext(Dispatchers.IO) {
@@ -1535,7 +1891,38 @@ fun DownloadHubDialog(appState: FileExplorerState, onDismiss: () -> Unit) {
             Column(modifier = Modifier.widthIn(min = 440.dp, max = 640.dp)) {
                 Text(stringResource(R.string.dex_download_hub_hint), style = MaterialTheme.typography.bodySmall)
                 Spacer(Modifier.height(8.dp))
-                LazyColumn(modifier = Modifier.height(340.dp)) {
+                LazyColumn(modifier = Modifier.height(360.dp)) {
+                    if (remoteJobs.isNotEmpty()) {
+                        item {
+                            Text(
+                                stringResource(R.string.dex_browser_downloads),
+                                fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
+                            )
+                        }
+                        items(remoteJobs, key = { "job-" + it.id }) { job ->
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        if (job.originUrl.isNotBlank()) {
+                                            com.troikoss.continuum_explorer.managers.DownloadIpc.openSourcePage(context, job.originUrl)
+                                        }
+                                    }
+                                    .padding(vertical = 6.dp),
+                            ) {
+                                Text(job.filename.ifBlank { job.originUrl }, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(
+                                    "${job.state} - ${(job.progress * 100).toInt()}% - ${appState.formatSize(job.speedBytesPerSec)}/s",
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                                LinearProgressIndicator(
+                                    progress = { job.progress.coerceIn(0f, 1f) },
+                                    modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                                )
+                            }
+                            HorizontalDivider()
+                        }
+                    }
                     items(entries, key = { it.second }) { (title, uri, status) ->
                         Column(
                             modifier = Modifier
@@ -1562,18 +1949,36 @@ fun DownloadHubDialog(appState: FileExplorerState, onDismiss: () -> Unit) {
                     if (localFiles.isNotEmpty()) {
                         item { Spacer(Modifier.height(8.dp)); Text(stringResource(R.string.dex_downloads_folder), fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold) }
                         items(localFiles, key = { "local-" + it.absolutePath }) { file ->
-                            Text(
-                                file.name,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable {
-                                        onDismiss()
-                                        openFile(context, file, siblings = localFiles)
+                            Column(modifier = Modifier.padding(vertical = 2.dp)) {
+                                Text(
+                                    file.name,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            onDismiss()
+                                            openFile(context, file, siblings = localFiles)
+                                        }
+                                        .padding(vertical = 4.dp),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                val origin = origins[file.name]
+                                if (origin != null) {
+                                    val host = com.troikoss.continuum_explorer.managers.DownloadIpc.hostOf(origin)
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Text(
+                                            stringResource(R.string.dex_downloaded_from, host ?: origin),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            modifier = Modifier.weight(1f),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        TextButton(onClick = {
+                                            com.troikoss.continuum_explorer.managers.DownloadIpc.openSourcePage(context, origin)
+                                        }) { Text(stringResource(R.string.dex_open_source_page)) }
                                     }
-                                    .padding(vertical = 4.dp),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                                }
+                            }
                         }
                     }
                 }
@@ -1631,7 +2036,7 @@ fun AutoSorterDialog(appState: FileExplorerState, onDismiss: () -> Unit) {
                     Box {
                         OutlinedButton(onClick = { kindMenu = true }) { Text(newKind) }
                         DropdownMenu(expanded = kindMenu, onDismissRequest = { kindMenu = false }) {
-                            listOf("ext", "keyword").forEach { k ->
+                            listOf("ext", "keyword", "domain").forEach { k ->
                                 DropdownMenuItem(text = { Text(k) }, onClick = {
                                     newKind = k
                                     kindMenu = false
@@ -1684,6 +2089,7 @@ fun DeXDialogHost(
         DexDialog.CommandPalette -> CommandPaletteDialog(appState, onDialog = { onDialog(it) }, onToggleDualPane = onToggleDualPane) { onDialog(null) }
         DexDialog.DownloadHub -> DownloadHubDialog(appState) { onDialog(null) }
         DexDialog.AutoSorter -> AutoSorterDialog(appState) { onDialog(null) }
+        DexDialog.AddToArchive -> AddToArchiveDialog(appState) { onDialog(null) }
         null -> Unit
     }
 }

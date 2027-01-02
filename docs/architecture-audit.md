@@ -124,3 +124,25 @@ CI on the release `.so`).
     today.
 15. **Auto-sorter** — extension/keyword rules over Downloads with a 30 s
     polling loop, never overwriting (`AutoSorter` + dialog).
+
+## Wave 5 addendum (fixes + breadth)
+
+- **Instant-search bug (fixed):** `RustOps.events()` closed the Rust
+  session in `awaitClose` on *normal* completion, killing the scan session
+  the moment indexing finished. Search/dedupe/analyzer reads then hit dead
+  sessions. Lifecycle contract now: terminal events never close; early
+  cancel cancels the op; callers own close. Ctrl+P also gained an
+  activity-level `dispatchKeyEvent` fallback (focus-independent on DeX).
+- **Updater (hardened):** URLs were already repo-correct; every failure was
+  silent. Fetch now records per-source diagnostics (shown in Settings) and
+  adds sibling-proven API-guided exact-asset discovery (API locates asset
+  URLs only — the 403-proof property is preserved).
+- **Persistent index:** `index` op kind loads a bincode index file when the
+  root matches, else scans+saves; a `notify` inotify watcher maintains the
+  session entries and re-persists debounced. Ctrl+P is instant on launch.
+- **SMB:** Rust `smb` crate (blocking single-threaded feature) behind the
+  existing `SmbProvider` contract; smbj remains the per-operation fallback.
+  Domain-authenticated shares: enter `DOMAIN\user` as the username.
+- **IPC:** contract v1 specified in `docs/download-ipc-contract.md`; the
+  file-manager client (live jobs, origin tags, domain AutoSorter rules) is
+  implemented and degrades silently until Dextop-rust ships its provider.

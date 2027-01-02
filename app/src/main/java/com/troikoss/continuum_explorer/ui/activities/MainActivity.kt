@@ -39,6 +39,16 @@ import com.troikoss.continuum_explorer.utils.GlobalEvents
 
 open class MainActivity : AppCompatActivity() {
 
+    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+        if (event.action == android.view.KeyEvent.ACTION_DOWN &&
+            com.troikoss.continuum_explorer.ui.dex.DexKeyBus.handler?.invoke(event) == true
+        ) {
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+
     private val inactivityHandler = Handler(Looper.getMainLooper())
     private val sleepRunnable = Runnable {
         android.util.Log.d("MainActivity", "Inactivity timeout reached, closing app")

@@ -36,6 +36,15 @@ share HTTP server in `continuum-network::lan`. Kotlin additions are the
 DeX UI (`ui/dex/DeXDialogs.kt`), the `AutoSorter` rules manager, and the
 APK inspector section — all presentation/Android-API bound (MUST-KOTLIN),
 with every heavy operation delegated to the Rust sessions.
+Wave 5 (fixes + breadth) repaired the RustOps session lifecycle (terminal
+completion no longer closes sessions — the wave-4 instant-search bug),
+added the in-app updater diagnostics surface + sibling-proven API-guided
+asset discovery, a persistent bincode search index with an inotify watcher
+(`continuum-fs::ops` `index` kind), SMB in Rust (`continuum-network::smb`
+over the `smb` crate, smbj fallback retained), archive creation
+(zip create/append, 7z create, tar.zst create in `continuum-archive`),
+installed-apps library + APK extraction, and the file-manager side of the
+download IPC contract (`docs/download-ipc-contract.md`, `DownloadIpc`).
 Wave 3 added the in-app updater: `version.json` decision logic (parse,
 URL allowlist, version comparison) in `continuum-core::updater` with a
 Kotlin fallback parser; fetch/download/verify/install and all UI stay

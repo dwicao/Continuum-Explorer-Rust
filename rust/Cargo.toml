@@ -33,3 +33,10 @@ opt-level = 3
 codegen-units = 1
 lto = "fat"
 strip = true
+
+# sspi (via smb) pins pkcs1 =0.8.0-rc.4 (macos/ios-only dep), which cannot
+# unify with the stable pkcs1 ^0.8 required by russh. The vendored copy
+# relaxes that single requirement to ^0.8; the code is otherwise untouched
+# (upstream sspi 0.23.1). Remove this patch when smb/sspi move past rc pins.
+[patch.crates-io]
+sspi = { path = "vendor/sspi" }

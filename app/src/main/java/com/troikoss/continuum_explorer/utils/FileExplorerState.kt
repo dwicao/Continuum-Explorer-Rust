@@ -261,6 +261,8 @@ class FileExplorerState(
                 context.getString(R.string.nav_archives)
             } else if (libraryItem == LibraryItem.Apks) {
                 context.getString(R.string.nav_apks)
+            } else if (libraryItem == LibraryItem.InstalledApps) {
+                context.getString(R.string.nav_installed_apps)
             } else if (libraryItem == LibraryItem.Games) {
                 context.getString(R.string.nav_game_saves)
             } else if (libraryItem == LibraryItem.NetworkStorages) {
@@ -477,6 +479,15 @@ class FileExplorerState(
                 length = 0L,
                 provider = LocalProvider,
                 providerId = "virtual://apks"
+            )
+
+            libraryItem == LibraryItem.InstalledApps -> UniversalFile(
+                name = context.getString(R.string.nav_installed_apps),
+                isDirectory = true,
+                lastModified = 0L,
+                length = 0L,
+                provider = LocalProvider,
+                providerId = "virtual://installed_apps"
             )
 
             libraryItem == LibraryItem.Videos -> UniversalFile(
@@ -776,6 +787,7 @@ class FileExplorerState(
                     LibraryItem.Documents -> DocumentsManager.getDocumentsFiles(context)
                     LibraryItem.Archives -> com.troikoss.continuum_explorer.managers.ArchivesManager.getArchivesFiles(context)
                     LibraryItem.Apks -> com.troikoss.continuum_explorer.managers.ApksManager.getApksFiles(context)
+                    LibraryItem.InstalledApps -> com.troikoss.continuum_explorer.managers.InstalledAppsManager.getInstalledFiles(context)
                     LibraryItem.Games -> GamesManager.getGames(context, appConfigs)
                     LibraryItem.NetworkStorages -> appConfigs.networkConnections.map { conn ->
                         UniversalFile(
@@ -933,6 +945,7 @@ class FileExplorerState(
                     LibraryItem.Documents -> "documents"
                     LibraryItem.Archives -> "archives"
                     LibraryItem.Apks -> "apks"
+                    LibraryItem.InstalledApps -> "installed_apps"
                     LibraryItem.Games -> "games_manager"
                     LibraryItem.NetworkStorages -> "network_storages"
                     LibraryItem.InternalStorage -> "internal_storage"
@@ -1114,6 +1127,8 @@ class FileExplorerState(
             "virtual://archives"
         } else if (libraryItem == LibraryItem.Apks) {
             "virtual://apks"
+        } else if (libraryItem == LibraryItem.InstalledApps) {
+            "virtual://installed_apps"
         } else if (libraryItem == LibraryItem.Games) {
             "virtual://games_manager"
         } else if (libraryItem == LibraryItem.NetworkStorages) {

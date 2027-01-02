@@ -38,6 +38,7 @@ import com.troikoss.continuum_explorer.utils.FileExplorerState
 import com.troikoss.continuum_explorer.utils.IconHelper.FileThumbnail
 import com.troikoss.continuum_explorer.utils.IconHelper.FolderPreview
 import com.troikoss.continuum_explorer.ui.dex.ApkInspectorSection
+import com.troikoss.continuum_explorer.ui.dex.InstalledAppActions
 import com.troikoss.continuum_explorer.utils.fadingEdge
 import com.troikoss.continuum_explorer.utils.getFileType
 import com.troikoss.continuum_explorer.utils.getImageResolution
@@ -194,6 +195,9 @@ fun DetailsPane(
                     }
                     if (file.name.lowercase().endsWith(".apk")) {
                         file.fileRef?.let { ApkInspectorSection(it) }
+                    }
+                    if (file.providerId.startsWith(com.troikoss.continuum_explorer.managers.InstalledAppsManager.ID_PREFIX)) {
+                        InstalledAppActions(file)
                     }
                 }
             }

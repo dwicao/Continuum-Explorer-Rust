@@ -1354,3 +1354,259 @@ pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge
     });
     if ok.unwrap_or(false) { 1 as jboolean } else { 0 as jboolean }
 }
+
+// ---------------------------------------------------------------------------
+// SMB (wave 5): continuum-network::smb over the pure-Rust `smb` crate.
+// Failure sentinels (empty/false) keep the Kotlin smbj path in charge.
+// ---------------------------------------------------------------------------
+
+#[no_mangle]
+pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge_nativeSmbProbe<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    host: JString<'local>,
+    port: jint,
+    user: JString<'local>,
+    pass: JString<'local>,
+    share: JString<'local>,
+) -> JString<'local> {
+    let host = read_string(&mut env, &host);
+    let user = read_string(&mut env, &user);
+    let pass = read_string(&mut env, &pass);
+    let share = read_string(&mut env, &share);
+    let text = guard(String::new(), || {
+        continuum_network::smb::probe(&host, port.max(0) as u16, &user, &pass, &share)
+    });
+    out_string(&mut env, &text)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge_nativeSmbList<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    host: JString<'local>,
+    port: jint,
+    user: JString<'local>,
+    pass: JString<'local>,
+    share: JString<'local>,
+    path: JString<'local>,
+) -> JString<'local> {
+    let host = read_string(&mut env, &host);
+    let user = read_string(&mut env, &user);
+    let pass = read_string(&mut env, &pass);
+    let share = read_string(&mut env, &share);
+    let path = read_string(&mut env, &path);
+    let text = guard(String::new(), || {
+        continuum_network::smb::list(&host, port.max(0) as u16, &user, &pass, &share, &path)
+            .unwrap_or_default()
+    });
+    out_string(&mut env, &text)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge_nativeSmbDownload<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    host: JString<'local>,
+    port: jint,
+    user: JString<'local>,
+    pass: JString<'local>,
+    share: JString<'local>,
+    remote: JString<'local>,
+    dest: JString<'local>,
+) -> jboolean {
+    let host = read_string(&mut env, &host);
+    let user = read_string(&mut env, &user);
+    let pass = read_string(&mut env, &pass);
+    let share = read_string(&mut env, &share);
+    let remote = read_string(&mut env, &remote);
+    let dest = read_string(&mut env, &dest);
+    let ok = guard(false, || {
+        continuum_network::smb::download(
+            &host,
+            port.max(0) as u16,
+            &user,
+            &pass,
+            &share,
+            &remote,
+            &dest,
+        )
+        .is_ok()
+    });
+    if ok { 1 as jboolean } else { 0 as jboolean }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge_nativeSmbUpload<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    host: JString<'local>,
+    port: jint,
+    user: JString<'local>,
+    pass: JString<'local>,
+    share: JString<'local>,
+    src: JString<'local>,
+    remote: JString<'local>,
+) -> jboolean {
+    let host = read_string(&mut env, &host);
+    let user = read_string(&mut env, &user);
+    let pass = read_string(&mut env, &pass);
+    let share = read_string(&mut env, &share);
+    let src = read_string(&mut env, &src);
+    let remote = read_string(&mut env, &remote);
+    let ok = guard(false, || {
+        continuum_network::smb::upload(&host, port.max(0) as u16, &user, &pass, &share, &src, &remote)
+            .is_ok()
+    });
+    if ok { 1 as jboolean } else { 0 as jboolean }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge_nativeSmbRemove<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    host: JString<'local>,
+    port: jint,
+    user: JString<'local>,
+    pass: JString<'local>,
+    share: JString<'local>,
+    path: JString<'local>,
+    is_dir: jboolean,
+) -> jboolean {
+    let host = read_string(&mut env, &host);
+    let user = read_string(&mut env, &user);
+    let pass = read_string(&mut env, &pass);
+    let share = read_string(&mut env, &share);
+    let path = read_string(&mut env, &path);
+    let ok = guard(false, || {
+        continuum_network::smb::remove(
+            &host,
+            port.max(0) as u16,
+            &user,
+            &pass,
+            &share,
+            &path,
+            is_dir != 0,
+        )
+        .is_ok()
+    });
+    if ok { 1 as jboolean } else { 0 as jboolean }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge_nativeSmbMkdir<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    host: JString<'local>,
+    port: jint,
+    user: JString<'local>,
+    pass: JString<'local>,
+    share: JString<'local>,
+    path: JString<'local>,
+) -> jboolean {
+    let host = read_string(&mut env, &host);
+    let user = read_string(&mut env, &user);
+    let pass = read_string(&mut env, &pass);
+    let share = read_string(&mut env, &share);
+    let path = read_string(&mut env, &path);
+    let ok = guard(false, || {
+        continuum_network::smb::mkdir(&host, port.max(0) as u16, &user, &pass, &share, &path)
+            .is_ok()
+    });
+    if ok { 1 as jboolean } else { 0 as jboolean }
+}
+
+// ---------------------------------------------------------------------------
+// Archive creation (wave 5): items JSON = [["entryName","sourcePath"],...]
+// ---------------------------------------------------------------------------
+
+fn parse_archive_items(json: &str) -> Vec<(String, String)> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else {
+        return Vec::new();
+    };
+    let Some(arr) = v.as_array() else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|it| {
+            let a = it.as_array()?;
+            Some((
+                a.first()?.as_str()?.to_string(),
+                a.get(1)?.as_str()?.to_string(),
+            ))
+        })
+        .collect()
+}
+
+fn items_jni_call(
+    env: &mut JNIEnv,
+    dest: JString,
+    items_json: JString,
+    f: impl Fn(&str, &[(String, String)]) -> continuum_core::Result<()>,
+) -> jboolean {
+    let dest = read_string(env, &dest);
+    let items_json = read_string(env, &items_json);
+    let items = parse_archive_items(&items_json);
+    let ok = guard(false, || f(&dest, &items).is_ok());
+    if ok { 1 as jboolean } else { 0 as jboolean }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge_nativeZipCreate<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    dest: JString<'local>,
+    items_json: JString<'local>,
+) -> jboolean {
+    items_jni_call(&mut env, dest, items_json, continuum_archive::create_zip)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge_nativeZipAppend<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    dest: JString<'local>,
+    items_json: JString<'local>,
+) -> jboolean {
+    items_jni_call(&mut env, dest, items_json, continuum_archive::append_zip)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge_nativeSevenZipCreate<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    dest: JString<'local>,
+    items_json: JString<'local>,
+) -> jboolean {
+    items_jni_call(&mut env, dest, items_json, continuum_archive::create_7z)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_troikoss_continuum_1explorer_managers_RustBridge_nativeTarZstCreate<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    dest: JString<'local>,
+    items_json: JString<'local>,
+) -> jboolean {
+    items_jni_call(&mut env, dest, items_json, continuum_archive::create_tar_zst)
+}

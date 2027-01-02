@@ -222,6 +222,7 @@ fun SettingsScreen(onBack: () -> Unit) {
     var showAppTimeoutDialog by remember { mutableStateOf(false) }
     var showAboutDialog by remember { mutableStateOf(false) }
     var updateCheckState by remember { mutableIntStateOf(0) } // 0 idle, 1 checking, 2 up-to-date, 3 failed
+    var checkDiagnostics by remember { mutableStateOf(UpdateManager.diagnosticsText(context)) }
     var foundUpdate by remember { mutableStateOf<UpdateManager.RemoteVersion?>(null) }
 
     Scaffold(
@@ -852,6 +853,9 @@ fun SettingsScreen(onBack: () -> Unit) {
                         else -> null
                     }
                     if (statusText != null) Text(statusText)
+                    if (checkDiagnostics.isNotBlank()) {
+                        Text(checkDiagnostics, style = androidx.compose.material3.MaterialTheme.typography.labelSmall)
+                    }
                 },
                 leadingContent = { Icon(Icons.Default.Download, contentDescription = null) },
                 modifier = Modifier.clickable {
@@ -866,6 +870,7 @@ fun SettingsScreen(onBack: () -> Unit) {
                                 UpdateManager.CheckOutcome.UpToDate -> updateCheckState = 2
                                 else -> updateCheckState = 3
                             }
+                            checkDiagnostics = UpdateManager.diagnosticsText(context)
                         }
                     }
                 }

@@ -293,7 +293,7 @@ class AppConfigurations(private val context: Context) {
     val favoritePaths = mutableStateListOf<String>()
     val favoriteNames = mutableStateMapOf<String, String>()
     val safNames = mutableStateMapOf<String, String>()
-    val libraryOrder = mutableStateListOf("home", "gallery", "music", "recent", "downloads", "documents", "archives", "apks", "games_manager", "internal_storage", "trash", "network_storages")
+    val libraryOrder = mutableStateListOf("home", "gallery", "music", "recent", "downloads", "documents", "archives", "apks", "installed_apps", "games_manager", "internal_storage", "trash", "network_storages")
     val networkConnections = mutableStateListOf<NetworkConnection>()
     var isRecentVisible by mutableStateOf(true)
     var isGalleryVisible by mutableStateOf(true)
@@ -303,6 +303,7 @@ class AppConfigurations(private val context: Context) {
     var isDocumentsVisible by mutableStateOf(true)
     var isArchivesVisible by mutableStateOf(false)
     var isApksVisible by mutableStateOf(false)
+    var isInstalledAppsVisible by mutableStateOf(true)
     var isGamesVisible by mutableStateOf(false)
     var isInternalStorageVisible by mutableStateOf(false)
     var isTrashVisible by mutableStateOf(true)
@@ -327,7 +328,7 @@ class AppConfigurations(private val context: Context) {
         loadNetworkConnections()
 
         // Ensure all library items are present in the order list
-        val required = listOf("home", "gallery", "music", "recent", "downloads", "documents", "archives", "apks", "games_manager", "internal_storage", "trash", "network_storages")
+        val required = listOf("home", "gallery", "music", "recent", "downloads", "documents", "archives", "apks", "installed_apps", "games_manager", "internal_storage", "trash", "network_storages")
         required.forEach { id ->
             if (!libraryOrder.contains(id)) {
                 if (id == "home") {
@@ -346,6 +347,9 @@ class AppConfigurations(private val context: Context) {
                     libraryOrder.add(if (idx != -1) idx + 1 else libraryOrder.size, id)
                 } else if (id == "apks") {
                     val idx = libraryOrder.indexOf("archives")
+                    libraryOrder.add(if (idx != -1) idx + 1 else libraryOrder.size, id)
+                } else if (id == "installed_apps") {
+                    val idx = libraryOrder.indexOf("apks")
                     libraryOrder.add(if (idx != -1) idx + 1 else libraryOrder.size, id)
                 } else if (id == "games_manager") {
                     val idx = libraryOrder.indexOf("apks")
@@ -610,6 +614,7 @@ class AppConfigurations(private val context: Context) {
         isDocumentsVisible = prefs.getBoolean("is_documents_visible", true)
         isArchivesVisible = prefs.getBoolean("is_archives_visible", false)
         isApksVisible = prefs.getBoolean("is_apks_visible", false)
+        isInstalledAppsVisible = prefs.getBoolean("is_installed_apps_visible", true)
         isGamesVisible = if (prefs.contains("is_games_visible")) {
             prefs.getBoolean("is_games_visible", false)
         } else {
@@ -635,6 +640,7 @@ class AppConfigurations(private val context: Context) {
             putBoolean("is_documents_visible", isDocumentsVisible)
             putBoolean("is_archives_visible", isArchivesVisible)
             putBoolean("is_apks_visible", isApksVisible)
+            putBoolean("is_installed_apps_visible", isInstalledAppsVisible)
             putBoolean("is_games_visible", isGamesVisible)
             putBoolean("is_internal_storage_visible", isInternalStorageVisible)
             putBoolean("is_trash_visible", isTrashVisible)
@@ -689,6 +695,12 @@ class AppConfigurations(private val context: Context) {
 
     fun toggleArchivesVisibility() {
         isArchivesVisible = !isArchivesVisible
+        saveLibrarySettings()
+        GlobalEvents.triggerConfigUpdate()
+    }
+
+    fun toggleInstalledAppsVisibility() {
+        isInstalledAppsVisible = !isInstalledAppsVisible
         saveLibrarySettings()
         GlobalEvents.triggerConfigUpdate()
     }

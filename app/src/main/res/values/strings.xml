@@ -771,5 +771,25 @@
     <string name="dex_apk_version">Version: %1$s (%2$d)</string>
     <string name="dex_apk_permissions">Permissions: %1$d requested</string>
     <string name="dex_apk_abi">Native libs: %1$s</string>
+    <string name="dex_browser_downloads">Browser downloads (live)</string>
+    <string name="dex_downloaded_from">Downloaded from %1$s</string>
+    <string name="dex_open_source_page">Open source page</string>
+    <string name="dex_keep_rule">Keep:</string>
+    <string name="dex_preferred_folder">Path containing</string>
+    <string name="dex_apply_rule">Apply rule</string>
+    <string name="dex_diff_two_way">Two-Way Sync</string>
+    <string name="dex_diff_same">Same (%1$d)</string>
+    <string name="dex_diff_left_col">Left</string>
+    <string name="dex_diff_right_col">Right</string>
+    <string name="dex_diff_summary">Same %1$d - Modified %2$d - Only right %3$d - Only left %4$d</string>
+    <string name="nav_installed_apps">Installed apps</string>
+    <string name="dex_extract_apk">Extract APK</string>
+    <string name="dex_open_app">Open app</string>
+    <string name="dex_uninstall_app">Uninstall</string>
+    <string name="dex_apk_extracted">APK extracted to %1$s</string>
+    <string name="dex_apk_extract_failed">Could not extract APK</string>
+    <string name="dex_add_to_archive">Add selected to archive</string>
+    <string name="dex_archive_path">Archive path</string>
+    <string name="dex_archive_path_hint">Existing .zip is appended to; .7z and .tar.zst are repacked. New archives are created.</string>
 </resources>
 

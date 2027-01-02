@@ -59,18 +59,23 @@ object AutoSorter {
             .edit().putString(KEY_RULES, arr.toString()).apply()
     }
 
-    private fun matches(file: File, rule: Rule): Boolean = when (rule.kind) {
+    internal fun matches(file: File, rule: Rule, origins: Map<String, String> = emptyMap()): Boolean = when (rule.kind) {
         "ext" -> {
             val ext = file.name.substringAfterLast('.', "").lowercase()
             val pat = rule.pattern.trim().trimStart('.').lowercase()
             pat.isNotEmpty() && ext == pat
         }
         "keyword" -> file.name.contains(rule.pattern, ignoreCase = true)
+        "domain" -> {
+            val origin = origins[file.name] ?: origins[file.name.substringBeforeLast('.')] ?: ""
+            val host = DownloadIpc.hostOf(origin) ?: ""
+            host.isNotEmpty() && host.contains(rule.pattern.trim().lowercase(), ignoreCase = true)
+        }
         else -> false
     }
 
     /** Moves matching top-level Downloads files. Returns files moved. */
-    suspend fun applyNow(context: Context): Int = withContext(Dispatchers.IO) {
+    suspend fun applyNow(context: Context, origins: Map<String, String> = emptyMap()): Int = withContext(Dispatchers.IO) {
         val rules = load(context)
         if (rules.isEmpty()) return@withContext 0
         val downloads = android.os.Environment.getExternalStoragePublicDirectory(
@@ -79,7 +84,7 @@ object AutoSorter {
         val files = downloads.listFiles()?.filter { it.isFile } ?: return@withContext 0
         var moved = 0
         for (file in files) {
-            val rule = rules.firstOrNull { matches(file, it) } ?: continue
+            val rule = rules.firstOrNull { matches(file, it, origins) } ?: continue
             val destDir = File(rule.folder)
             if (!destDir.exists()) destDir.mkdirs()
             var dest = File(destDir, file.name)
@@ -104,7 +109,9 @@ object AutoSorter {
         pollingJob = scope.launch(Dispatchers.IO) {
             while (true) {
                 if (isEnabled(appContext)) {
-                    runCatching { applyNow(appContext) }
+                    runCatching {
+                        applyNow(appContext, DownloadIpc.originByFilename(appContext))
+                    }
                 }
                 delay(30_000)
             }

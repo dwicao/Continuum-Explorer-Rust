@@ -156,3 +156,158 @@ class UpdateManagerTest {
         assertNull(UpdateManager.parseExpectedSha256("abcd1234"))
     }
 }
+
+/**
+ * Wave-5 fetch-strategy tests (JDK HttpServer on loopback; the Kotlin
+ * fallback parser path runs because no native lib exists on the JVM).
+ */
+class UpdateFetchStrategyTest {
+
+    private val manifest57 = """
+        {
+          "versionName": "10.1",
+          "versionCode": 57,
+          "tag": "v10.1-rust5",
+          "apkUrl": "https://github.com/dwicao/Continuum-Explorer-Rust/releases/download/v10.1-rust5/continuum-explorer-10.1-arm64-v8a-aosp-testkey-signed.apk",
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "size": 1000,
+          "releaseNotes": "wave5",
+          "publishedAt": "2027-01-02",
+          "minVersionCode": 0
+        }
+    """.trimIndent()
+
+    private fun httpGet(url: String): UpdateManager.FetchResult = try {
+        val conn = (java.net.URL(url).openConnection() as java.net.HttpURLConnection).apply {
+            connectTimeout = 5_000
+            readTimeout = 5_000
+            instanceFollowRedirects = true
+            setRequestProperty("User-Agent", "test")
+        }
+        val code = conn.responseCode
+        if (code in 200..299) {
+            UpdateManager.FetchResult(code, conn.inputStream.readBytes().toString(Charsets.UTF_8), null)
+        } else {
+            conn.errorStream?.close()
+            UpdateManager.FetchResult(code, null, null)
+        }
+    } catch (e: Exception) {
+        UpdateManager.FetchResult(null, null, e.javaClass.simpleName)
+    }
+
+    private fun serve(): Triple<com.sun.net.httpserver.HttpServer, Int, String> {
+        val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        fun reply(path: String, code: Int, body: String, redirectTo: String? = null) {
+            server.createContext(path) { ex ->
+                try {
+                    if (redirectTo != null) {
+                        ex.responseHeaders.set("Location", redirectTo)
+                        ex.sendResponseHeaders(302, -1)
+                    } else {
+                        val bytes = body.toByteArray(Charsets.UTF_8)
+                        ex.sendResponseHeaders(code, bytes.size.toLong())
+                        ex.responseBody.use { it.write(bytes) }
+                    }
+                } finally {
+                    ex.close()
+                }
+            }
+        }
+        reply("/manifest", 200, manifest57)
+        reply("/redirect", 302, "", "/manifest")
+        reply("/missing", 404, "nope")
+        server.start()
+        val port = server.address.port
+        return Triple(server, port, "http://127.0.0.1:$port")
+    }
+
+    @org.junit.Test
+    fun manifestViaRedirectIsFetchedAndParsed() = kotlinx.coroutines.runBlocking {
+        val (server, _, base) = serve()
+        try {
+            val remote = UpdateManager.fetchRemoteVersionInternal(
+                context = null,
+                manifestUrls = listOf("$base/redirect"),
+                apiUrl = "$base/unused-api",
+                currentCode = 56,
+                currentName = "10.1",
+                httpGet = ::httpGet,
+            )
+            assertNotNull(remote)
+            assertEquals(57L, remote!!.versionCode)
+            assertTrue(UpdateManager.lastDiagnostics.any { it.second.contains("200") })
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @org.junit.Test
+    fun apiGuidedAssetDiscoveryWhenManifestUrls404() = kotlinx.coroutines.runBlocking {
+        val (server, port, base) = serve()
+        try {
+            val apiJson = """
+                {"tag_name":"v10.1-rust5","draft":false,"assets":[
+                  {"name":"version.json","browser_download_url":"$base/manifest"},
+                  {"name":"x.apk","browser_download_url":"$base/manifest"}
+                ]}
+            """.trimIndent()
+            server.createContext("/api") { ex ->
+                val bytes = apiJson.toByteArray(Charsets.UTF_8)
+                ex.sendResponseHeaders(200, bytes.size.toLong())
+                ex.responseBody.use { it.write(bytes) }
+                ex.close()
+            }
+            val remote = UpdateManager.fetchRemoteVersionInternal(
+                context = null,
+                manifestUrls = listOf("$base/missing"),
+                apiUrl = "$base/api",
+                currentCode = 56,
+                currentName = "10.1",
+                httpGet = ::httpGet,
+                // Local HttpServer URLs are http://127.0.0.1 — production
+                // trust (https + allowlisted host) is covered separately.
+                trustCheck = { true },
+            )
+            assertNotNull(remote)
+            assertEquals(57L, remote!!.versionCode)
+            assertEquals("v10.1-rust5", remote.tag)
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @org.junit.Test
+    fun allSourcesDownReturnsNullAndRecordsDiagnostics() = kotlinx.coroutines.runBlocking {
+        val (server, _, base) = serve()
+        try {
+            val remote = UpdateManager.fetchRemoteVersionInternal(
+                context = null,
+                manifestUrls = listOf("$base/missing"),
+                apiUrl = "$base/missing",
+                currentCode = 56,
+                currentName = "10.1",
+                httpGet = ::httpGet,
+            )
+            assertNull(remote)
+            assertTrue(UpdateManager.lastDiagnostics.isNotEmpty())
+            assertTrue(UpdateManager.lastDiagnostics.all { it.second.contains("404") })
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @org.junit.Test
+    fun findManifestAssetUrlFiltersUntrusted() {
+        val api = """
+            {"assets":[
+              {"name":"version.json","browser_download_url":"https://evil.example.com/version.json"},
+              {"name":"version.json","browser_download_url":"https://github.com/dwicao/Continuum-Explorer-Rust/releases/download/v10.1-rust5/version.json"}
+            ]}
+        """.trimIndent()
+        assertEquals(
+            "https://github.com/dwicao/Continuum-Explorer-Rust/releases/download/v10.1-rust5/version.json",
+            UpdateManager.findManifestAssetUrl(api),
+        )
+        assertNull(UpdateManager.findManifestAssetUrl("{}"))
+    }
+}

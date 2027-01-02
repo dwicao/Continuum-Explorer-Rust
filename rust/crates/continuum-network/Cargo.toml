@@ -3,7 +3,7 @@ name = "continuum-network"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Network storage engines ported from the Kotlin providers: blocking FTP client with FTPS upgrade (rustls, passive mode), WebDAV over plain HTTP (own std client) and HTTPS (reqwest blocking + rustls), and SFTP over russh/russh-sftp with JSch-compatible host-key pinning. SMB stays on smbj/Kotlin (see PORTING-MAP.md)."
+description = "Network storage engines ported from the Kotlin providers: blocking FTP client with FTPS upgrade (rustls, passive mode), WebDAV over plain HTTP (own std client) and HTTPS (reqwest blocking + rustls), and SFTP over russh/russh-sftp with JSch-compatible host-key pinning. SMB2/3 via the pure-Rust `smb` crate (blocking single-threaded mode); Kotlin smbj remains the provider fallback."
 
 [lib]
 name = "continuum_network"
@@ -20,3 +20,4 @@ russh = { version = "0.67", features = ["ring"] }
 russh-sftp = "4"
 tokio = { version = "1", features = ["rt", "net", "time", "io-util", "fs"] }
 sha2 = "0.10"
+smb = { version = "0.13", default-features = false, features = ["single_threaded", "sign", "encrypt", "compress", "netbios-transport"] }

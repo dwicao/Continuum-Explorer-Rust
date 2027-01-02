@@ -4,6 +4,13 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 class RustOpsTest {
 
@@ -66,6 +73,45 @@ class RustOpsTest {
 
         val unknown = RustOps.parseEvent(JSONObject("""{"type":"weird","message":"m"}"""))
         assertTrue(unknown is RustOps.OpEvent.Error)
+    }
+
+    @Test
+    fun eventsDoesNotCancelSessionAfterDone() = runBlocking {
+        val cancelCalls = AtomicInteger(0)
+        val polls = AtomicInteger(0)
+        val flow = RustOps.events(
+            sessionId = 42L,
+            poller = { _, _ ->
+                when (polls.incrementAndGet()) {
+                    1 -> """[{"type":"progress","scannedFiles":1,"scannedBytes":2,"totalFiles":null,"totalBytes":null,"skipped":0}]"""
+                    else -> """[{"type":"done","files":1,"bytes":2}]"""
+                }
+            },
+            cancelOp = { cancelCalls.incrementAndGet(); true },
+        )
+        val events = flow.toList()
+        assertEquals(2, events.size)
+        assertTrue(events[1] is RustOps.OpEvent.Done)
+        // Terminal completion must NOT cancel the Rust session: scan
+        // sessions stay alive for later search/dedupe reads (wave-5 bug).
+        assertEquals(0, cancelCalls.get())
+    }
+
+    @Test
+    fun eventsCancelsSessionOnEarlyCollectionCancel() = runBlocking {
+        val cancelled = AtomicBoolean(false)
+        val flow = RustOps.events(
+            sessionId = 7L,
+            poller = { _, _ -> "[]" },
+            cancelOp = { cancelled.set(true); true },
+        )
+        val collecting = async { flow.toList() }
+        delay(250)
+        collecting.cancel()
+        withTimeout(3_000) {
+            runCatching { collecting.await() }
+        }
+        assertTrue("early cancel must cancel the Rust op", cancelled.get())
     }
 
     @Test

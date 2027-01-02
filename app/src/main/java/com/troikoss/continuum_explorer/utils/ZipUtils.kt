@@ -827,6 +827,29 @@ object ZipUtils {
                 }
             }
             
+            // Wave 5: unencrypted archives of plain local files are
+            // created by the Rust engines; zip4j stays for encrypted
+            // output, folders, and non-local inputs.
+            val unencrypted = settings.encryptionMethod == net.lingala.zip4j.model.enums.EncryptionMethod.NONE &&
+                settings.password == null
+            if (unencrypted && foldersToAdd.isEmpty() && filesToAdd.isNotEmpty() &&
+                !FileOperationsManager.isCancelled.value
+            ) {
+                val items = filesToAdd.map { it.name to it.absolutePath }
+                val destName = destFile.name.lowercase()
+                val created = when {
+                    destName.endsWith(".zip") -> RustBridge.zipCreate(destFile.absolutePath, items)
+                    destName.endsWith(".7z") -> RustBridge.sevenZipCreate(destFile.absolutePath, items)
+                    destName.endsWith(".tar.zst") || destName.endsWith(".tzst") ->
+                        RustBridge.tarZstCreate(destFile.absolutePath, items)
+                    else -> false
+                }
+                if (created) {
+                    return@withContext
+                }
+                destFile.delete()
+            }
+
             zipFile.isRunInThread = true
             val progressMonitor = zipFile.progressMonitor
             
@@ -846,6 +869,75 @@ object ZipUtils {
             withContext(Dispatchers.Main) {
                 Toast.makeText(context, context.getString(R.string.msg_compression_failed, e.message), Toast.LENGTH_SHORT).show()
             }
+        }
+    }
+
+    /**
+     * Adds plain local files to an existing archive (wave 5).
+     * ZIP appends in place (Rust repack-copy); 7z/tar.zst repack via a
+     * staging directory using the Rust extract/create engines.
+     * Returns true when the archive was updated.
+     */
+    suspend fun addToArchive(context: Context, archive: File, files: List<File>): Boolean = withContext(Dispatchers.IO) {
+        val localFiles = files.filter { it.isFile }
+        if (localFiles.isEmpty()) return@withContext false
+        val name = archive.name.lowercase()
+        val items = localFiles.map { it.name to it.absolutePath }
+        try {
+            when {
+                name.endsWith(".zip") -> {
+                    if (!archive.exists()) {
+                        RustBridge.zipCreate(archive.absolutePath, items)
+                    } else {
+                        RustBridge.zipAppend(archive.absolutePath, items)
+                    }
+                }
+                name.endsWith(".7z") || name.endsWith(".tar.zst") || name.endsWith(".tzst") -> {
+                    val is7z = name.endsWith(".7z")
+                    val stage = File.createTempFile("repack-", "", context.cacheDir).apply { delete(); mkdirs() }
+                    try {
+                        val listJson = if (is7z) RustBridge.sevenZipListJson(archive.absolutePath)
+                        else RustBridge.tarListJson(archive.absolutePath)
+                        if (listJson != null) {
+                            val arr = org.json.JSONArray(listJson)
+                            for (i in 0 until arr.length()) {
+                                val entryName = arr.getJSONObject(i).optString("name").trimEnd('/')
+                                if (entryName.isEmpty()) continue
+                                val dest = File(stage, entryName)
+                                dest.parentFile?.mkdirs()
+                                val ok = if (is7z) {
+                                    RustBridge.sevenZipExtract(archive.absolutePath, entryName, dest.absolutePath)
+                                } else {
+                                    RustBridge.tarExtract(archive.absolutePath, entryName, dest.absolutePath)
+                                }
+                                if (!ok) dest.delete()
+                            }
+                        }
+                        // Stage the new files next to the extracted ones.
+                        val allItems = mutableListOf<Pair<String, String>>()
+                        stage.walkTopDown().filter { it.isFile }.forEach {
+                            allItems.add(it.relativeTo(stage).path.replace('\\', '/') to it.absolutePath)
+                        }
+                        allItems.addAll(items)
+                        val tmpArchive = File(archive.parentFile, archive.name + ".repack-tmp")
+                        val created = if (is7z) {
+                            RustBridge.sevenZipCreate(tmpArchive.absolutePath, allItems)
+                        } else {
+                            RustBridge.tarZstCreate(tmpArchive.absolutePath, allItems)
+                        }
+                        if (created && tmpArchive.renameTo(archive)) true else {
+                            tmpArchive.delete()
+                            false
+                        }
+                    } finally {
+                        stage.deleteRecursively()
+                    }
+                }
+                else -> false
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
+            false
         }
     }
 

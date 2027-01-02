@@ -86,32 +86,55 @@ object RustOps {
 
     fun open(config: JSONObject): Long = RustBridge.opOpen(config.toString())
 
-    fun events(sessionId: Long): Flow<OpEvent> = callbackFlow {
+    fun events(sessionId: Long): Flow<OpEvent> =
+        events(
+            sessionId,
+            poller = { id, max -> RustBridge.opPoll(id, max) },
+            cancelOp = { RustBridge.opCancel(it) },
+        )
+
+    /**
+     * Session event stream with injectable transport (unit-testable).
+     *
+     * Lifecycle contract (wave-5 fix): reaching a terminal event
+     * (Done/Error) NEVER cancels or closes the Rust session — scan
+     * sessions must stay alive for later search/dedupe/analyzer reads.
+     * Cancelling collection before a terminal event cancels the Rust
+     * operation (but still does not close it: the caller owns close).
+     */
+    internal fun events(
+        sessionId: Long,
+        poller: (sessionId: Long, maxEvents: Int) -> String,
+        cancelOp: (sessionId: Long) -> Boolean,
+    ): Flow<OpEvent> = callbackFlow {
         if (sessionId == 0L) {
             trySend(OpEvent.Error("Rust engine unavailable"))
             close()
             return@callbackFlow
         }
-        var finished = false
-        while (!finished) {
-            val raw = RustBridge.opPoll(sessionId, 256)
-            try {
-                val arr = JSONArray(raw)
-                for (i in 0 until arr.length()) {
-                    val ev = parseEvent(arr.getJSONObject(i))
-                    if (ev is OpEvent.Done || ev is OpEvent.Error) finished = true
-                    trySend(ev)
+        var terminal = false
+        try {
+            while (!terminal) {
+                val raw = poller(sessionId, 256)
+                try {
+                    val arr = JSONArray(raw)
+                    for (i in 0 until arr.length()) {
+                        val ev = parseEvent(arr.getJSONObject(i))
+                        if (ev is OpEvent.Done || ev is OpEvent.Error) terminal = true
+                        trySend(ev)
+                    }
+                } catch (_: Exception) {
+                    // keep polling; a malformed batch must not kill the stream
                 }
-            } catch (_: Exception) {
-                // keep polling; a malformed batch must not kill the stream
+                if (!terminal) delay(70)
             }
-            if (!finished) delay(70)
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            // Early collection cancel: stop the Rust op (session itself
+            // stays caller-owned; terminal paths never reach here).
+            if (!terminal) runCatching { cancelOp(sessionId) }
+            throw ce
         }
         close()
-        awaitClose {
-            RustBridge.opCancel(sessionId)
-            RustBridge.opClose(sessionId)
-        }
     }.flowOn(Dispatchers.IO)
 
     fun pause(sessionId: Long): Boolean = RustBridge.opPause(sessionId)
@@ -154,6 +177,17 @@ object RustOps {
 
     fun scan(roots: List<String>): Long =
         open(JSONObject().put("kind", "scan").put("roots", JSONArray(roots)))
+
+    /** Persistent index session: loads the bincode index when present
+     *  (same root), otherwise scans and saves; a watcher keeps the
+     *  session entries fresh while it stays open. */
+    fun index(root: String, file: String): Long =
+        open(
+            JSONObject()
+                .put("kind", "index")
+                .put("root", root)
+                .put("file", file)
+        )
 
     fun search(scanSession: Long, query: String, mode: String = "fuzzy", limit: Int = 500): Long =
         open(

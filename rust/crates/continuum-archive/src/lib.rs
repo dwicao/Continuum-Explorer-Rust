@@ -9,7 +9,7 @@ use continuum_core::Result;
 use serde::Serialize;
 use std::fs::File;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ZipEntryInfo {
@@ -366,3 +366,214 @@ mod tar_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Archive creation / append (wave 5): zip create (above), zip append via
+// repack-copy, 7z create via staging + compress_to_path, tar.zst create.
+// Entry items are (entry_name, source_path) pairs; a name ending in '/'
+// denotes a directory entry.
+// ---------------------------------------------------------------------------
+
+fn stage_items(
+    items: &[(String, String)],
+) -> std::result::Result<PathBuf, continuum_core::Error> {
+    use std::path::PathBuf as PBuf;
+    let stage = std::env::temp_dir().join(format!(
+        "continuum-stage-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&stage)?;
+    for (name, src) in items {
+        // Sanitize: keep only Normal components (no `..`/absolute escapes).
+        let mut rel = PBuf::new();
+        for comp in Path::new(name).components() {
+            if let std::path::Component::Normal(os) = comp {
+                rel.push(os);
+            }
+        }
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        let dest = stage.join(&rel);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if name.ends_with('/') || Path::new(src).is_dir() {
+            std::fs::create_dir_all(&dest)?;
+        } else if std::fs::hard_link(src, &dest).is_err() {
+            std::fs::copy(src, &dest)?;
+        }
+    }
+    Ok(stage)
+}
+
+/// Append entries to an existing ZIP by repacking: copy every existing
+/// entry into a fresh archive, then the new items; the temp archive
+/// replaces the original atomically (rename).
+pub fn append_zip(archive_path: &str, items: &[(String, String)]) -> Result<()> {
+    let tmp_path = format!("{archive_path}.append-tmp");
+    {
+        let existing = File::open(archive_path)?;
+        let mut reader = zip::ZipArchive::new(existing)
+            .map_err(|e| continuum_core::Error(format!("zip open: {e}")))?;
+        let out_file = File::create(&tmp_path)?;
+        let mut writer = zip::ZipWriter::new(out_file);
+        let options: zip::write::SimpleFileOptions =
+            zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+        for i in 0..reader.len() {
+            let mut entry = reader
+                .by_index(i)
+                .map_err(|e| continuum_core::Error(format!("zip entry: {e}")))?;
+            let name = entry.name().to_string();
+            if entry.is_dir() {
+                writer
+                    .add_directory(&name, options)
+                    .map_err(|e| continuum_core::Error(format!("zip dir: {e}")))?;
+            } else {
+                writer
+                    .start_file(&name, options)
+                    .map_err(|e| continuum_core::Error(format!("zip start: {e}")))?;
+                io::copy(&mut entry, &mut writer)
+                    .map_err(continuum_core::Error::from)?;
+            }
+        }
+        for (name, src) in items {
+            if name.ends_with('/') {
+                writer
+                    .add_directory(name, options)
+                    .map_err(|e| continuum_core::Error(format!("zip dir: {e}")))?;
+                continue;
+            }
+            writer
+                .start_file(name, options)
+                .map_err(|e| continuum_core::Error(format!("zip start: {e}")))?;
+            let data = std::fs::read(src)?;
+            writer.write_all(&data)?;
+        }
+        writer
+            .finish()
+            .map_err(|e| continuum_core::Error(format!("zip finish: {e}")))?;
+    }
+    std::fs::rename(&tmp_path, archive_path)?;
+    Ok(())
+}
+
+/// Create a .7z archive from (entry_name, source_path) pairs by staging
+/// the tree and compressing it with sevenz-rust.
+pub fn create_7z(dest_path: &str, items: &[(String, String)]) -> Result<()> {
+    let stage = stage_items(items)?;
+    let result = sevenz_rust::compress_to_path(&stage, Path::new(dest_path))
+        .map_err(|e| continuum_core::Error(format!("7z create: {e}")));
+    let _ = std::fs::remove_dir_all(&stage);
+    result
+}
+
+/// Create a .tar.zst archive from (entry_name, source_path) pairs.
+pub fn create_tar_zst(dest_path: &str, items: &[(String, String)]) -> Result<()> {
+    let file = File::create(dest_path)?;
+    let encoder = zstd::stream::write::Encoder::new(file, 3)
+        .map_err(|e| continuum_core::Error(format!("zstd encoder: {e}")))?;
+    let mut builder = tar::Builder::new(encoder);
+    for (name, src) in items {
+        if name.ends_with('/') || Path::new(src).is_dir() {
+            let trimmed = name.trim_end_matches('/');
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Directory);
+            header.set_mode(0o755);
+            builder
+                .append_data(&mut header, trimmed, io::empty())
+                .map_err(|e| continuum_core::Error(format!("tar dir: {e}")))?;
+            continue;
+        }
+        let data = std::fs::read(src)?;
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        builder
+            .append_data(&mut header, name.as_str(), &data[..])
+            .map_err(|e| continuum_core::Error(format!("tar entry: {e}")))?;
+    }
+    builder
+        .finish()
+        .map_err(|e| continuum_core::Error(format!("tar finish: {e}")))?;
+    let encoder = builder
+        .into_inner()
+        .map_err(|e| continuum_core::Error(format!("tar inner: {e}")))?;
+    encoder
+        .finish()
+        .map_err(|e| continuum_core::Error(format!("zstd finish: {e}")))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod create_tests {
+    use super::*;
+
+    #[test]
+    fn zip_create_then_append_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("continuum-zipcreate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        std::fs::write(&a, b"alpha").unwrap();
+        std::fs::write(&b, b"beta-content").unwrap();
+        let archive = dir.join("out.zip");
+        create_zip(
+            &archive.to_string_lossy(),
+            &[("a.txt".to_string(), a.to_string_lossy().into_owned())],
+        )
+        .unwrap();
+        append_zip(
+            &archive.to_string_lossy(),
+            &[("sub/b.txt".to_string(), b.to_string_lossy().into_owned())],
+        )
+        .unwrap();
+        let entries = list_entries(&archive.to_string_lossy()).unwrap();
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["a.txt", "sub/b.txt"], "{entries:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sevenz_and_tarzst_create_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("continuum-archcreate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("hello.txt");
+        std::fs::write(&src, b"hello sevenz").unwrap();
+        let items = vec![("hello.txt".to_string(), src.to_string_lossy().into_owned())];
+
+        let z7 = dir.join("out.7z");
+        create_7z(&z7.to_string_lossy(), &items).unwrap();
+        let listed = list_7z_entries(&z7.to_string_lossy()).unwrap();
+        assert!(
+            listed.iter().any(|e| e.name.ends_with("hello.txt")),
+            "{listed:?}"
+        );
+
+        let tz = dir.join("out.tar.zst");
+        create_tar_zst(&tz.to_string_lossy(), &items).unwrap();
+        let listed = list_tar(&tz.to_string_lossy()).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "hello.txt");
+        let out = dir.join("extracted.txt");
+        extract_tar_entry(
+            &tz.to_string_lossy(),
+            "hello.txt",
+            &out.to_string_lossy(),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), b"hello sevenz");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+

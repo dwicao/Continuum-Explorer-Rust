@@ -12,11 +12,13 @@ import com.hierynomus.mssmb2.SMB2ShareAccess
 import com.hierynomus.smbj.SMBClient
 import com.hierynomus.smbj.auth.AuthenticationContext
 import com.hierynomus.smbj.share.DiskShare
+import com.troikoss.continuum_explorer.managers.RustBridge
 import com.troikoss.continuum_explorer.model.*
 import com.troikoss.continuum_explorer.utils.NetworkProviderException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.Closeable
+import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -57,6 +59,41 @@ class SmbProvider(
         val trimmed = remotePath.trim('/')
         val slashIdx = trimmed.indexOf('/')
         return if (slashIdx < 0) "" else trimmed.substring(slashIdx + 1)
+    }
+
+    private val tempDir: File = File(appContext.cacheDir, "smb-stage").apply { mkdirs() }
+
+    private val smbPort: Int
+        get() = if (connection.port == 0) connection.protocol.defaultPort else connection.port
+
+    // Rust SMB backend (wave 5): JSON list -> UniversalFiles, or null to
+    // fall back to the smbj implementation below.
+    private fun rustListChildren(id: String): List<UniversalFile>? {
+        val json = RustBridge.smbListJson(
+            connection.host, smbPort, connection.username, connection.password,
+            shareName, idToPath(id),
+        ) ?: return null
+        return try {
+            val arr = org.json.JSONArray(json)
+            List(arr.length()) { i ->
+                val o = arr.getJSONObject(i)
+                val name = o.optString("name")
+                val isDir = o.optBoolean("is_dir")
+                UniversalFile(
+                    name = name,
+                    isDirectory = isDir,
+                    lastModified = o.optLong("mtime_ms"),
+                    length = if (isDir) 0L else o.optLong("size").coerceAtLeast(0),
+                    provider = this,
+                    providerId = pathToId(
+                        if (idToPath(id).isEmpty()) name else "${idToPath(id)}/$name"
+                    ),
+                    parentId = id,
+                )
+            }
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private val shareName: String by lazy { extractShare(connection.remotePath) }
@@ -152,6 +189,7 @@ class SmbProvider(
     }
 
     override suspend fun listChildren(id: String): List<UniversalFile> = mutex.withLock {
+        rustListChildren(id)?.let { return@withLock it }
         val share = ensureShare()
         val dirPath = idToPath(id).replace('/', '\\')
         val searchPath = if (dirPath.isEmpty()) "*" else "$dirPath\\*"
@@ -211,6 +249,23 @@ class SmbProvider(
     }
 
     override fun openInput(id: String): InputStream {
+        val staged = File(tempDir, "dl-${System.nanoTime()}.tmp")
+        val rustOk = RustBridge.smbDownload(
+            connection.host, smbPort, connection.username, connection.password,
+            shareName, idToPath(id), staged.absolutePath,
+        )
+        if (rustOk) {
+            val delegate = java.io.FileInputStream(staged)
+            return object : InputStream() {
+                override fun read() = delegate.read()
+                override fun read(b: ByteArray, off: Int, len: Int) = delegate.read(b, off, len)
+                override fun close() {
+                    try { delegate.close() } catch (_: Exception) {}
+                    staged.delete()
+                }
+            }
+        }
+        staged.delete()
         val share = ensureShare()
         val path = idToPath(id).replace('/', '\\')
         val file = share.openFile(
@@ -238,7 +293,11 @@ class SmbProvider(
         val parentPath = idToPath(parentId).replace('/', '\\')
         val childPath = if (parentPath.isEmpty()) name else "$parentPath\\$name"
         if (isDirectory) {
-            share.mkdir(childPath)
+            val rustMade = RustBridge.smbMkdir(
+                connection.host, smbPort, connection.username, connection.password,
+                shareName, childPath.replace('\\', '/'),
+            )
+            if (!rustMade) share.mkdir(childPath)
         } else {
             share.openFile(
                 childPath,
@@ -261,17 +320,8 @@ class SmbProvider(
     }
 
     override fun createAndOpenOutput(parentId: String, name: String): Pair<UniversalFile, OutputStream> {
-        val share = ensureShare()
         val parentPath = idToPath(parentId).replace('/', '\\')
         val childPath = if (parentPath.isEmpty()) name else "$parentPath\\$name"
-        val file = share.openFile(
-            childPath,
-            EnumSet.of(AccessMask.GENERIC_WRITE),
-            EnumSet.of(FileAttributes.FILE_ATTRIBUTE_NORMAL),
-            EnumSet.of(SMB2ShareAccess.FILE_SHARE_READ, SMB2ShareAccess.FILE_SHARE_WRITE),
-            SMB2CreateDisposition.FILE_OVERWRITE_IF,
-            EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE)
-        )
         val universalFile = UniversalFile(
             name = name,
             isDirectory = false,
@@ -281,17 +331,54 @@ class SmbProvider(
             providerId = pathToId(childPath.replace('\\', '/')),
             parentId = parentId,
         )
-        val delegate = file.outputStream
+        // Wave 5: stage locally, upload on close — Rust SMB first, smbj
+        // (existing implementation) as the fallback uploader.
+        val staged = File(tempDir, "ul-${System.nanoTime()}.tmp")
+        val delegate = java.io.FileOutputStream(staged)
         val stream = object : OutputStream() {
             override fun write(b: Int) = delegate.write(b)
             override fun write(b: ByteArray, off: Int, len: Int) = delegate.write(b, off, len)
             override fun flush() = delegate.flush()
-            override fun close() { delegate.close(); file.close() }
+            override fun close() {
+                try { delegate.close() } catch (_: Exception) {}
+                try {
+                    val rustOk = RustBridge.smbUpload(
+                        connection.host, smbPort, connection.username, connection.password,
+                        shareName, staged.absolutePath, childPath.replace('\\', '/'),
+                    )
+                    if (!rustOk) {
+                        val share = ensureShare()
+                        share.openFile(
+                            childPath,
+                            EnumSet.of(AccessMask.GENERIC_WRITE),
+                            EnumSet.of(FileAttributes.FILE_ATTRIBUTE_NORMAL),
+                            EnumSet.of(SMB2ShareAccess.FILE_SHARE_READ, SMB2ShareAccess.FILE_SHARE_WRITE),
+                            SMB2CreateDisposition.FILE_OVERWRITE_IF,
+                            EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE)
+                        ).use { file ->
+                            staged.inputStream().use { inp ->
+                                file.outputStream.use { out -> inp.copyTo(out) }
+                            }
+                        }
+                    }
+                } finally {
+                    staged.delete()
+                }
+            }
         }
         return Pair(universalFile, stream)
     }
 
     override fun delete(id: String): Boolean {
+        val rustPath = idToPath(id)
+        val rustDeleted = RustBridge.smbRemove(
+            connection.host, smbPort, connection.username, connection.password,
+            shareName, rustPath, false,
+        ) || RustBridge.smbRemove(
+            connection.host, smbPort, connection.username, connection.password,
+            shareName, rustPath, true,
+        )
+        if (rustDeleted) return true
         return try {
             val share = ensureShare()
             val path = idToPath(id).replace('/', '\\')

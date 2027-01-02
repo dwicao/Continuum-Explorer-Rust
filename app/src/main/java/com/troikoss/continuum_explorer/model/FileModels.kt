@@ -11,7 +11,7 @@ import java.io.File
 /**
  * Represents a virtual/special view mode for the file list.
  */
-enum class LibraryItem { None, Home, Recent, Gallery, Videos, Music, Downloads, Documents, Archives, Apks, RecycleBin, Games, InternalStorage, NetworkStorages }
+enum class LibraryItem { None, Home, Recent, Gallery, Videos, Music, Downloads, Documents, Archives, Apks, RecycleBin, Games, InternalStorage, NetworkStorages, InstalledApps }
 
 /**
  * Represents a navigation destination in the side pane.
@@ -28,6 +28,7 @@ sealed class NavSection {
     object Documents : NavSection()
     object Archives : NavSection()
     object Apks : NavSection()
+    object InstalledApps : NavSection()
     object Games : NavSection()
     object NetworkStorages : NavSection()
     data class RemovableVolume(val volumeIndex: Int) : NavSection()

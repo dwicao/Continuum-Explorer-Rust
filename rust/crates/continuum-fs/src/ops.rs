@@ -78,6 +78,7 @@ struct Session {
     paused: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
     events: Arc<Mutex<VecDeque<OpEvent>>>,
     entries: Arc<Mutex<Vec<ScanEntry>>>,
     result: Arc<Mutex<Option<Value>>>,
@@ -89,6 +90,7 @@ impl Session {
             paused: Arc::new(AtomicBool::new(false)),
             cancel: Arc::new(AtomicBool::new(false)),
             finished: Arc::new(AtomicBool::new(false)),
+            stop: Arc::new(AtomicBool::new(false)),
             events: Arc::new(Mutex::new(VecDeque::new())),
             entries: Arc::new(Mutex::new(Vec::new())),
             result: Arc::new(Mutex::new(None)),
@@ -170,7 +172,19 @@ pub fn open_op(params_json: &str) -> u64 {
     let session = Session::new();
     let handle = register(session.clone());
     match kind {
-        "scan" | "index" => {
+        "index" => {
+            let root = params["root"].as_str().unwrap_or("").to_string();
+            let file = params["file"].as_str().unwrap_or("").to_string();
+            if root.is_empty() || file.is_empty() {
+                session.fail("missing root/file".into());
+                return handle;
+            }
+            let session_arc = session.clone();
+            spawn(session.clone(), move || {
+                run_index(&session, &session_arc, &root, &file)
+            });
+        }
+        "scan" => {
             let roots = string_array(&params, "roots");
             if roots.is_empty() {
                 session.fail("missing roots".into());
@@ -307,6 +321,9 @@ pub fn is_finished(id: u64) -> bool {
 }
 
 pub fn close_op(id: u64) -> bool {
+    if let Some(session) = get_session(id) {
+        session.stop.store(true, Ordering::Relaxed);
+    }
     registry()
         .sessions
         .lock()
@@ -454,6 +471,193 @@ fn run_scan(session: &Session, roots: &[String]) {
     }
     session.emit(OpEvent::Done { files, bytes });
     session.finish();
+}
+
+// ---------------------------------------------------------------------------
+// Persistent index (wave 5): bincode file + inotify watcher. The session's
+// entry list is loaded from disk when possible, kept fresh by a watcher
+// thread, and re-persisted (debounced) after changes — this is what makes
+// Ctrl+P instant on launch instead of scan-bound.
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize)]
+struct IndexFile {
+    root: String,
+    saved_at_ms: i64,
+    entries: Vec<ScanEntry>,
+}
+
+fn normalize_root(root: &str) -> String {
+    let trimmed = root.trim_end_matches('/');
+    if trimmed.is_empty() {
+        "/".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn load_index_file(file: &str, root: &str) -> Option<Vec<ScanEntry>> {
+    let bytes = std::fs::read(file).ok()?;
+    let parsed: IndexFile = bincode::deserialize(&bytes).ok()?;
+    if normalize_root(&parsed.root) != normalize_root(root) {
+        return None;
+    }
+    Some(parsed.entries)
+}
+
+fn save_index_file(file: &str, root: &str, entries: &[ScanEntry]) -> bool {
+    if let Some(parent) = Path::new(file).parent() {
+        if !parent.as_os_str().is_empty() && std::fs::create_dir_all(parent).is_err() {
+            return false;
+        }
+    }
+    let saved_at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let payload = IndexFile {
+        root: normalize_root(root),
+        saved_at_ms,
+        entries: entries.to_vec(),
+    };
+    let Ok(bytes) = bincode::serialize(&payload) else {
+        return false;
+    };
+    let tmp = format!("{file}.tmp");
+    if std::fs::write(&tmp, &bytes).is_err() {
+        return false;
+    }
+    std::fs::rename(&tmp, file).is_ok()
+}
+
+fn upsert_entry(entries: &mut Vec<ScanEntry>, entry: ScanEntry) {
+    if let Some(slot) = entries.iter_mut().find(|x| x.path == entry.path) {
+        *slot = entry;
+    } else {
+        entries.push(entry);
+    }
+}
+
+fn remove_path_entries(entries: &mut Vec<ScanEntry>, path: &str) {
+    let prefix = format!("{path}/");
+    entries.retain(|x| x.path != path && !x.path.starts_with(&prefix));
+}
+
+fn apply_watched_path(session: &Session, entries: &mut Vec<ScanEntry>, path: &Path, root: &Path) {
+    let path_str = path.to_string_lossy().into_owned();
+    if normalize_root(&path_str) == normalize_root(&root.to_string_lossy()) {
+        return;
+    }
+    if path.exists() {
+        if let Ok(md) = std::fs::metadata(path) {
+            let entry = entry_from_metadata(path, &md);
+            upsert_entry(entries, entry.clone());
+            if entry.is_dir {
+                // New directory: index its whole subtree.
+                let mut added: Vec<ScanEntry> = Vec::new();
+                let _ = walk_into(&[path_str.clone()], session, false, |e| {
+                    added.push(e.clone());
+                    true
+                });
+                for e in added {
+                    upsert_entry(entries, e);
+                }
+            }
+        }
+    } else {
+        remove_path_entries(entries, &path_str);
+    }
+}
+
+fn run_index_watcher(session: Arc<Session>, root: String, file: String) {
+    use notify::{RecursiveMode, Watcher};
+    let (tx, rx) = std::sync::mpsc::channel::<notify::Result<notify::Event>>();
+    let mut watcher = match notify::recommended_watcher(tx) {
+        Ok(w) => w,
+        Err(_) => return, // watcher unavailable: index still works statically
+    };
+    if watcher.watch(Path::new(&root), RecursiveMode::Recursive).is_err() {
+        return;
+    }
+    let root_path = PathBuf::from(&root);
+    while !session.stop.load(Ordering::Relaxed) && !session.cancelled() {
+        // Batch events until a short quiet window, then apply + persist.
+        let first = match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(ev) => ev,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        let mut batch: Vec<PathBuf> = Vec::new();
+        let mut push_event = |ev: notify::Result<notify::Event>, batch: &mut Vec<PathBuf>| {
+            if let Ok(ev) = ev {
+                batch.extend(ev.paths);
+            }
+        };
+        push_event(first, &mut batch);
+        loop {
+            match rx.recv_timeout(Duration::from_millis(120)) {
+                Ok(ev) => push_event(ev, &mut batch),
+                Err(_) => break,
+            }
+        }
+        if batch.is_empty() {
+            continue;
+        }
+        let mut entries = match session.entries.lock() {
+            Ok(g) => g,
+            Err(_) => break,
+        };
+        for p in &batch {
+            apply_watched_path(&session, &mut entries, p, &root_path);
+        }
+        let snapshot: Vec<ScanEntry> = entries.clone();
+        drop(entries);
+        let _ = save_index_file(&file, &root, &snapshot);
+    }
+}
+
+fn run_index(session: &Session, session_arc: &Arc<Session>, root: &str, file: &str) {
+    let root_norm = normalize_root(root);
+    let loaded = load_index_file(file, &root_norm);
+    let entries: Vec<ScanEntry> = match loaded {
+        Some(entries) => entries,
+        None => {
+            // First run (or stale root): full scan, then persist.
+            let mut collected: Vec<ScanEntry> = Vec::new();
+            let p = Path::new(root);
+            if p.is_file() {
+                if let Ok(md) = std::fs::metadata(p) {
+                    collected.push(entry_from_metadata(p, &md));
+                }
+            } else if p.is_dir() {
+                let ok = walk_into(&[root.to_string()], session, true, |e| {
+                    collected.push(e.clone());
+                    true
+                });
+                if !ok {
+                    session.fail("cancelled".into());
+                    return;
+                }
+            }
+            let _ = save_index_file(file, &root_norm, &collected);
+            collected
+        }
+    };
+    let files = entries.iter().filter(|e| !e.is_dir).count() as u64;
+    let bytes: u64 = entries.iter().map(|e| e.size.max(0) as u64).sum();
+    if let Ok(mut slot) = session.entries.lock() {
+        *slot = entries;
+    }
+    session.emit(OpEvent::Done { files, bytes });
+    session.finish();
+    // Watcher runs for the session lifetime (until close/cancel) so later
+    // search sessions over this index see fresh entries.
+    let watcher_session = session_arc.clone();
+    let watcher_root = root_norm.clone();
+    let watcher_file = file.to_string();
+    let _ = std::thread::Builder::new()
+        .name("continuum-index-watch".to_string())
+        .spawn(move || run_index_watcher(watcher_session, watcher_root, watcher_file));
 }
 
 fn unique_dest(dst: &Path) -> PathBuf {
@@ -913,6 +1117,7 @@ fn run_diff(session: &Session, left_root: &str, right_root: &str, use_hash: bool
     let mut new_files: Vec<String> = Vec::new();
     let mut modified: Vec<String> = Vec::new();
     let mut missing: Vec<String> = Vec::new();
+    let mut same_files: Vec<String> = Vec::new();
     let mut keys: Vec<&String> = left.keys().chain(right.keys()).collect();
     keys.sort();
     keys.dedup();
@@ -952,6 +1157,8 @@ fn run_diff(session: &Session, left_root: &str, right_root: &str, use_hash: bool
                         path: rel.clone(),
                         kind: "modified".into(),
                     });
+                } else if !l.is_dir {
+                    same_files.push(rel.clone());
                 }
             }
             (None, None) => {}
@@ -961,6 +1168,7 @@ fn run_diff(session: &Session, left_root: &str, right_root: &str, use_hash: bool
         "new": new_files,
         "modified": modified,
         "missing": missing,
+        "same": same_files,
     });
     if let Ok(mut slot) = session.result.lock() {
         *slot = Some(result);
@@ -1156,5 +1364,70 @@ mod tests {
             "{events:?}"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn index_persists_loads_and_watches() {
+        let root = temp_root("index");
+        let filedir = temp_root("indexfile");
+        let file = filedir.join("idx.bin");
+        write_file(&root.join("a.txt"), b"one");
+        write_file(&root.join("sub/b.txt"), b"two");
+
+        let open_index = |root: &Path, file: &Path| {
+            open_op(
+                &json!({"kind":"index","root":root.to_string_lossy(),"file":file.to_string_lossy()})
+                    .to_string(),
+            )
+        };
+        let has_path = |id: u64, suffix: &str| -> bool {
+            let (_, page) = op_entries(id, 0, 5000);
+            page.iter().any(|e| e.path.ends_with(suffix))
+        };
+
+        let id = open_index(&root, &file);
+        assert_ne!(id, 0);
+        let events = drain_until_finished(id, 15);
+        assert!(events.iter().any(|e| matches!(e, OpEvent::Done { files: 2, .. })), "{events:?}");
+        assert!(has_path(id, "a.txt"));
+        assert!(file.exists(), "index file must be persisted");
+        assert!(close_op(id));
+        std::thread::sleep(Duration::from_millis(300));
+
+        // Reopen: loads from disk (would also pass via rescan, but the
+        // watcher assertions below prove the live-index path).
+        let id2 = open_index(&root, &file);
+        let events2 = drain_until_finished(id2, 15);
+        assert!(events2.iter().any(|e| matches!(e, OpEvent::Done { files: 2, .. })), "{events2:?}");
+        assert!(has_path(id2, "sub/b.txt"));
+
+        // Watcher picks up creations without a new scan session.
+        write_file(&root.join("c.txt"), b"three");
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        let mut appeared = false;
+        while std::time::Instant::now() < deadline {
+            if has_path(id2, "c.txt") {
+                appeared = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(appeared, "watcher did not index c.txt in time");
+
+        // ...and removals.
+        std::fs::remove_file(root.join("a.txt")).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        let mut vanished = false;
+        while std::time::Instant::now() < deadline {
+            if !has_path(id2, "a.txt") {
+                vanished = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(vanished, "watcher did not drop a.txt in time");
+        assert!(close_op(id2));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&filedir);
     }
 }

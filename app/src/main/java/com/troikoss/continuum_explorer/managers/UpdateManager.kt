@@ -249,7 +249,10 @@ object UpdateManager {
 
     /** Parses `/repos/{owner}/{repo}/releases/latest` (fallback source only).
      *  Returns the candidate (sha256 still blank) plus its `.sha256` asset URL. */
-    private fun parseGitHubReleaseApi(jsonText: String): Pair<RemoteVersion, String>? {
+    internal fun parseGitHubReleaseApi(
+        jsonText: String,
+        trustCheck: (String?) -> Boolean = ::isTrustedUpdateUrl,
+    ): Pair<RemoteVersion, String>? {
         val obj = runCatching { JSONObject(jsonText) }.getOrNull() ?: return null
         if (obj.optBoolean("draft", false)) return null
         val tag = obj.optStringOrEmpty("tag_name")
@@ -262,7 +265,7 @@ object UpdateManager {
             val asset = assets.optJSONObject(i) ?: continue
             val name = asset.optStringOrEmpty("name")
             val url = asset.optStringOrEmpty("browser_download_url")
-            if (!isTrustedUpdateUrl(url)) continue
+            if (!trustCheck(url)) continue
             when {
                 name.endsWith(".apk", ignoreCase = true) && apkUrl.isEmpty() -> {
                     apkUrl = url
@@ -290,7 +293,17 @@ object UpdateManager {
 
     // --- fetching ------------------------------------------------------------
 
-    private fun fetchText(url: String, userAgent: String): String? = runCatching {
+    internal data class FetchResult(val httpCode: Int?, val body: String?, val error: String?) {
+        val summary: String
+            get() = when {
+                body != null -> "HTTP $httpCode OK"
+                error != null -> error
+                httpCode != null -> "HTTP $httpCode"
+                else -> "no response"
+            }
+    }
+
+    internal fun fetchTextResult(url: String, userAgent: String): FetchResult = try {
         val request = Request.Builder()
             .url(url)
             .header("User-Agent", userAgent)
@@ -299,9 +312,58 @@ object UpdateManager {
             .get()
             .build()
         httpClient.newCall(request).execute().use { resp ->
-            if (!resp.isSuccessful) null else resp.body?.string()
+            if (resp.isSuccessful) {
+                FetchResult(resp.code, resp.body?.string(), null)
+            } else {
+                resp.body?.close()
+                FetchResult(resp.code, null, null)
+            }
         }
-    }.getOrNull()
+    } catch (e: Exception) {
+        FetchResult(null, null, "${e.javaClass.simpleName}: ${e.message?.take(80)}")
+    }
+
+    private fun fetchText(url: String, userAgent: String): String? =
+        fetchTextResult(url, userAgent).body
+
+    // --- diagnostics (wave 5): every source attempt is recorded so the
+    // Settings screen can show exactly what the updater tried. ---
+
+    private const val KEY_DIAGNOSTICS = "diagnostics_json"
+
+    @Volatile
+    var lastDiagnostics: List<Pair<String, String>> = emptyList()
+        private set
+
+    private fun recordDiagnostics(context: Context?, attempts: List<Pair<String, String>>) {
+        lastDiagnostics = attempts
+        if (context == null) return
+        runCatching {
+            val arr = org.json.JSONArray()
+            attempts.forEach { (url, summary) ->
+                arr.put(org.json.JSONObject().put("url", url).put("result", summary))
+            }
+            prefs(context).edit().putString(KEY_DIAGNOSTICS, arr.toString()).apply()
+        }
+    }
+
+    fun diagnosticsText(context: Context): String {
+        val attempts = lastDiagnostics.ifEmpty {
+            runCatching {
+                val raw = prefs(context).getString(KEY_DIAGNOSTICS, null) ?: return ""
+                val arr = org.json.JSONArray(raw)
+                List(arr.length()) { i ->
+                    val o = arr.getJSONObject(i)
+                    o.optString("url") to o.optString("result")
+                }
+            }.getOrDefault(emptyList())
+        }
+        if (attempts.isEmpty()) return ""
+        return "Updater sources:\n" + attempts.joinToString("\n") { (url, result) ->
+            val shortUrl = url.removePrefix("https://")
+            "$shortUrl -> $result"
+        }
+    }
 
     /**
      * Fetches all manifest sources in parallel and returns the newest
@@ -312,28 +374,106 @@ object UpdateManager {
      */
     suspend fun fetchRemoteVersion(context: Context): RemoteVersion? = withContext(Dispatchers.IO) {
         val userAgent = "Continuum-Updater/${currentVersionName(context)}"
-        val currentCode = currentVersionCode(context)
-        val currentName = currentVersionName(context)
+        fetchRemoteVersionInternal(
+            context = context,
+            manifestUrls = MANIFEST_URLS,
+            apiUrl = LATEST_RELEASE_API,
+            currentCode = currentVersionCode(context),
+            currentName = currentVersionName(context),
+            httpGet = { url -> fetchTextResult(url, userAgent) },
+        )
+    }
+
+    /**
+     * Core fetch strategy (wave 5, transport-injectable for JVM tests):
+     * 1) parallel `version.json` asset + raw sources; 2) API-guided
+     * discovery of the exact release-asset URLs (sibling-proven pattern),
+     * fetching the manifest asset directly. The REST API is never used
+     * as the manifest source itself — only to locate asset URLs — so a
+     * 403 from the API cannot poison a check whose assets are reachable.
+     * Every attempt lands in diagnostics.
+     */
+    internal suspend fun fetchRemoteVersionInternal(
+        context: Context?,
+        manifestUrls: List<String>,
+        apiUrl: String,
+        currentCode: Long,
+        currentName: String,
+        httpGet: (String) -> FetchResult,
+        trustCheck: (String?) -> Boolean = ::isTrustedUpdateUrl,
+    ): RemoteVersion? = withContext(Dispatchers.IO) {
+        val attempts = mutableListOf<Pair<String, String>>()
 
         val fetched = kotlinx.coroutines.coroutineScope {
-            MANIFEST_URLS.map { url ->
-                async { url to fetchText(url, userAgent) }
+            manifestUrls.map { url ->
+                async { url to httpGet(url).also { attempts += url to it.summary } }
             }.awaitAll()
         }
-        val candidates = fetched.mapNotNull { (_, text) ->
-            text?.let { decideFromManifestText(it, currentCode, currentName) }
+        val candidates = fetched.mapNotNull { (_, result) ->
+            result.body?.let { decideFromManifestText(it, currentCode, currentName) }
         }
         if (candidates.isNotEmpty()) {
+            recordDiagnostics(context, attempts)
             return@withContext pickNewest(candidates)
         }
 
-        // Last-resort API fallback (version.json lagging a fresh tag).
-        val apiText = fetchText(LATEST_RELEASE_API, userAgent) ?: return@withContext null
-        val (apiCandidate, shaUrl) = parseGitHubReleaseApi(apiText) ?: return@withContext null
-        if (shaUrl.isBlank()) return@withContext null // no checksum asset: refuse
-        val shaText = fetchText(shaUrl, userAgent) ?: return@withContext null
-        val expected = parseExpectedSha256(shaText) ?: return@withContext null
+        // API-guided asset discovery (version.json lagging a fresh tag,
+        // or redirect-based asset fetch failing on this network).
+        val apiResult = httpGet(apiUrl)
+        attempts += apiUrl to apiResult.summary
+        val apiText = apiResult.body
+        if (apiText == null) {
+            recordDiagnostics(context, attempts)
+            return@withContext null
+        }
+        val (apiCandidate, shaUrl) = parseGitHubReleaseApi(apiText, trustCheck) ?: run {
+            recordDiagnostics(context, attempts)
+            return@withContext null
+        }
+        // Prefer the manifest asset itself when the API lists one.
+        val manifestAssetUrl = findManifestAssetUrl(apiText, trustCheck)
+        if (!manifestAssetUrl.isNullOrBlank()) {
+            val assetResult = httpGet(manifestAssetUrl)
+            attempts += manifestAssetUrl to assetResult.summary
+            val fromAsset = assetResult.body?.let {
+                decideFromManifestText(it, currentCode, currentName)
+            }
+            if (fromAsset != null) {
+                recordDiagnostics(context, attempts)
+                return@withContext fromAsset
+            }
+        }
+        if (shaUrl.isBlank()) {
+            recordDiagnostics(context, attempts)
+            return@withContext null // no checksum asset: refuse
+        }
+        val shaResult = httpGet(shaUrl)
+        attempts += shaUrl to shaResult.summary
+        val expected = shaResult.body?.let { parseExpectedSha256(it) }
+        if (expected == null) {
+            recordDiagnostics(context, attempts)
+            return@withContext null
+        }
+        recordDiagnostics(context, attempts)
         apiCandidate.copy(sha256 = expected)
+    }
+
+    /** Exact `version.json` asset URL from a release-API payload, if any. */
+    internal fun findManifestAssetUrl(
+        apiJsonText: String,
+        trustCheck: (String?) -> Boolean = ::isTrustedUpdateUrl,
+    ): String? {
+        val obj = runCatching { JSONObject(apiJsonText) }.getOrNull() ?: return null
+        val assets = obj.optJSONArray("assets") ?: return null
+        for (i in 0 until assets.length()) {
+            val asset = assets.optJSONObject(i) ?: continue
+            val name = asset.optStringOrEmpty("name")
+            val url = asset.optStringOrEmpty("browser_download_url")
+            if (name.equals("version.json", ignoreCase = true) && trustCheck(url)) {
+                return url
+            }
+        }
+        return null
     }
 
     private fun pickNewest(candidates: List<RemoteVersion>): RemoteVersion? =

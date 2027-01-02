@@ -339,6 +339,7 @@ fun NavigationPane(
                 "documents" -> appState.appConfigs.isDocumentsVisible
                 "archives" -> appState.appConfigs.isArchivesVisible
                 "apks" -> appState.appConfigs.isApksVisible
+                "installed_apps" -> appState.appConfigs.isInstalledAppsVisible
                 "games_manager" -> appState.appConfigs.isGamesVisible
                 "network_storages" -> false
                 else -> true
@@ -733,6 +734,16 @@ fun NavigationPane(
                                     appState = appState,
                                     textAlphaProvider = textAlphaProvider,
                                     section = NavSection.Apks,
+                                    isMinimized = isMinimized
+                                )
+                                "installed_apps" -> NavItem(
+                                    label = stringResource(R.string.nav_installed_apps),
+                                    icon = Icons.Default.Android,
+                                    customIcon = R.drawable.ic_android_logo,
+                                    onClick = { onItemSelected(NavSection.InstalledApps) },
+                                    appState = appState,
+                                    textAlphaProvider = textAlphaProvider,
+                                    section = NavSection.InstalledApps,
                                     isMinimized = isMinimized
                                 )
                                 "games_manager" -> NavItem(
@@ -1824,6 +1835,7 @@ private fun NavContextMenu(
                                     NavSection.Documents -> appState.appConfigs.toggleDocumentsVisibility()
                                     NavSection.Archives -> appState.appConfigs.toggleArchivesVisibility()
                                     NavSection.Apks -> appState.appConfigs.toggleApksVisibility()
+                                    NavSection.InstalledApps -> appState.appConfigs.toggleInstalledAppsVisibility()
                                     NavSection.Games -> appState.appConfigs.toggleGamesVisibility()
                                     NavSection.RecycleBin -> appState.appConfigs.toggleTrashVisibility()
                                     else -> {}

@@ -69,6 +69,10 @@ object RustBridge {
 
     private external fun nativeZipList(path: String): String
     private external fun nativeZipExtract(archive: String, entry: String, dest: String): Boolean
+    private external fun nativeZipCreate(dest: String, itemsJson: String): Boolean
+    private external fun nativeZipAppend(dest: String, itemsJson: String): Boolean
+    private external fun nativeSevenZipCreate(dest: String, itemsJson: String): Boolean
+    private external fun nativeTarZstCreate(dest: String, itemsJson: String): Boolean
 
     private external fun nativeFtpList(host: String, port: Int, user: String, pass: String, path: String, useTls: Boolean, acceptUntrusted: Boolean): String
     private external fun nativeFtpDownload(host: String, port: Int, user: String, pass: String, remote: String, dest: String, useTls: Boolean, acceptUntrusted: Boolean): Boolean
@@ -122,6 +126,12 @@ object RustBridge {
     private external fun nativeSftpRemove(host: String, port: Int, user: String, pass: String, path: String, isDir: Boolean, expectedPin: String): String
     private external fun nativeSftpMkdir(host: String, port: Int, user: String, pass: String, path: String, expectedPin: String): String
     private external fun nativeSftpRename(host: String, port: Int, user: String, pass: String, from: String, to: String, expectedPin: String): String
+    private external fun nativeSmbProbe(host: String, port: Int, user: String, pass: String, share: String): String
+    private external fun nativeSmbList(host: String, port: Int, user: String, pass: String, share: String, path: String): String
+    private external fun nativeSmbDownload(host: String, port: Int, user: String, pass: String, share: String, remote: String, dest: String): Boolean
+    private external fun nativeSmbUpload(host: String, port: Int, user: String, pass: String, share: String, src: String, remote: String): Boolean
+    private external fun nativeSmbRemove(host: String, port: Int, user: String, pass: String, share: String, path: String, isDir: Boolean): Boolean
+    private external fun nativeSmbMkdir(host: String, port: Int, user: String, pass: String, share: String, path: String): Boolean
 
     // --- safe wrappers: null / -1 / false means "use the Kotlin path" ---
 
@@ -208,6 +218,54 @@ object RustBridge {
         return try {
             hit()
             nativeZipExtract(archive, entry, dest)
+        } catch (t: Throwable) {
+            false
+        }
+    }
+
+    private fun itemsToJson(items: List<Pair<String, String>>): String {
+        val arr = org.json.JSONArray()
+        for ((name, src) in items) {
+            arr.put(org.json.JSONArray().put(name).put(src))
+        }
+        return arr.toString()
+    }
+
+    fun zipCreate(dest: String, items: List<Pair<String, String>>): Boolean {
+        if (!available) return false
+        return try {
+            hit()
+            nativeZipCreate(dest, itemsToJson(items))
+        } catch (t: Throwable) {
+            false
+        }
+    }
+
+    fun zipAppend(dest: String, items: List<Pair<String, String>>): Boolean {
+        if (!available) return false
+        return try {
+            hit()
+            nativeZipAppend(dest, itemsToJson(items))
+        } catch (t: Throwable) {
+            false
+        }
+    }
+
+    fun sevenZipCreate(dest: String, items: List<Pair<String, String>>): Boolean {
+        if (!available) return false
+        return try {
+            hit()
+            nativeSevenZipCreate(dest, itemsToJson(items))
+        } catch (t: Throwable) {
+            false
+        }
+    }
+
+    fun tarZstCreate(dest: String, items: List<Pair<String, String>>): Boolean {
+        if (!available) return false
+        return try {
+            hit()
+            nativeTarZstCreate(dest, itemsToJson(items))
         } catch (t: Throwable) {
             false
         }
@@ -639,6 +697,66 @@ object RustBridge {
             nativeSftpRename(host, port, user, pass, from, to, expectedPin).takeIf { it.isNotEmpty() }
         } catch (t: Throwable) {
             null
+        }
+    }
+
+    fun smbProbeJson(host: String, port: Int, user: String, pass: String, share: String): String? {
+        if (!available) return null
+        return try {
+            hit()
+            nativeSmbProbe(host, port, user, pass, share).takeIf { it.isNotEmpty() }
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
+    fun smbListJson(host: String, port: Int, user: String, pass: String, share: String, path: String): String? {
+        if (!available) return null
+        return try {
+            hit()
+            nativeSmbList(host, port, user, pass, share, path).takeIf { it.isNotEmpty() }
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
+    fun smbDownload(host: String, port: Int, user: String, pass: String, share: String, remote: String, dest: String): Boolean {
+        if (!available) return false
+        return try {
+            hit()
+            nativeSmbDownload(host, port, user, pass, share, remote, dest)
+        } catch (t: Throwable) {
+            false
+        }
+    }
+
+    fun smbUpload(host: String, port: Int, user: String, pass: String, share: String, src: String, remote: String): Boolean {
+        if (!available) return false
+        return try {
+            hit()
+            nativeSmbUpload(host, port, user, pass, share, src, remote)
+        } catch (t: Throwable) {
+            false
+        }
+    }
+
+    fun smbRemove(host: String, port: Int, user: String, pass: String, share: String, path: String, isDir: Boolean): Boolean {
+        if (!available) return false
+        return try {
+            hit()
+            nativeSmbRemove(host, port, user, pass, share, path, isDir)
+        } catch (t: Throwable) {
+            false
+        }
+    }
+
+    fun smbMkdir(host: String, port: Int, user: String, pass: String, share: String, path: String): Boolean {
+        if (!available) return false
+        return try {
+            hit()
+            nativeSmbMkdir(host, port, user, pass, share, path)
+        } catch (t: Throwable) {
+            false
         }
     }
 
