@@ -110,6 +110,24 @@ fun TopBar(
     var searchQuery by remember { mutableStateOf(TextFieldValue("")) }
     var searchOptionsMenuExpanded by remember { mutableStateOf(false) }
     var searchSubfolders by remember { mutableStateOf(SettingsManager.searchSubfolders.value) }
+
+    // Live re-search while typing, but only after the first explicit
+    // submit put us in search mode (avoids re-walking the folder on the
+    // very first keystrokes of a brand-new search). The initial
+    // composition is skipped so a restored search-mode state with an
+    // empty field does not immediately tear the search down.
+    var liveSearchKey by remember { mutableStateOf(searchQuery.text to searchSubfolders) }
+    LaunchedEffect(searchQuery.text, searchSubfolders) {
+        val key = searchQuery.text to searchSubfolders
+        if (key == liveSearchKey) return@LaunchedEffect
+        liveSearchKey = key
+        if (appState.isSearchMode) {
+            delay(300)
+            if (appState.isSearchMode && (searchQuery.text to searchSubfolders) == key) {
+                appState.performSearch(searchQuery.text, searchSubfolders)
+            }
+        }
+    }
     var searchKindMenuExpanded by remember { mutableStateOf(false) }
 
     var addressBarFocusedOnce by remember { mutableStateOf(false) }

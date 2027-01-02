@@ -14,6 +14,8 @@ import android.widget.Toast
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -30,6 +32,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -77,6 +80,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.isCtrlPressed
 import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
@@ -318,6 +325,88 @@ private suspend fun scanAll(roots: List<String>): List<RustOps.ScanEntry> = with
     }
 }
 
+/**
+ * Ranges of [name] matched by the plain-text terms of an Everything-style
+ * [query] (case-insensitive), for result highlighting. Function terms
+ * (ext:/size:/dm:/path:/type:), negated terms, and wildcard terms do not
+ * highlight. Overlapping ranges are merged.
+ */
+internal fun searchHighlightRanges(name: String, query: String): List<IntRange> {
+    if (name.isEmpty() || query.isBlank()) return emptyList()
+    val tokens = mutableListOf<String>()
+    val cur = StringBuilder()
+    var inQuotes = false
+    fun flush() {
+        val t = cur.toString().trim()
+        if (t.isNotEmpty()) tokens += t
+        cur.clear()
+    }
+    for (ch in query) {
+        when {
+            ch == '"' -> inQuotes = !inQuotes
+            ch == '|' && !inQuotes -> flush()
+            ch.isWhitespace() && !inQuotes -> flush()
+            else -> cur.append(ch)
+        }
+    }
+    flush()
+
+    val lowerName = name.lowercase()
+    val ranges = mutableListOf<IntRange>()
+    for (token in tokens) {
+        if (token.startsWith("!")) continue
+        val lower = token.lowercase()
+        if (lower.startsWith("ext:") || lower.startsWith("size:") ||
+            lower.startsWith("dm:") || lower.startsWith("path:") ||
+            lower.startsWith("type:") || lower.contains('*') || lower.contains('?')
+        ) continue
+        var from = 0
+        while (true) {
+            val idx = lowerName.indexOf(lower, from)
+            if (idx < 0) break
+            ranges += idx..(idx + lower.length - 1)
+            from = idx + lower.length
+        }
+    }
+    if (ranges.isEmpty()) return emptyList()
+    val sorted = ranges.sortedBy { it.first }
+    val merged = mutableListOf<IntRange>()
+    for (r in sorted) {
+        val last = merged.lastOrNull()
+        if (last != null && r.first <= last.last + 1) {
+            merged[merged.lastIndex] = last.first..maxOf(last.last, r.last)
+        } else {
+            merged += r
+        }
+    }
+    return merged
+}
+
+/** [name] with query matches highlighted, for InstantSearch rows. */
+@Composable
+private fun highlightedSearchName(name: String, query: String): androidx.compose.ui.text.AnnotatedString {
+    val ranges = searchHighlightRanges(name, query)
+    if (ranges.isEmpty()) return androidx.compose.ui.text.AnnotatedString(name)
+    val highlightColor = MaterialTheme.colorScheme.primary
+    return buildAnnotatedString {
+        var pos = 0
+        for (r in ranges) {
+            if (r.first > pos) append(name.substring(pos, r.first))
+            withStyle(
+                SpanStyle(
+                    color = highlightColor,
+                    fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
+                )
+            ) {
+                append(name.substring(r.first, r.last + 1))
+            }
+            pos = r.last + 1
+        }
+        if (pos < name.length) append(name.substring(pos))
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun InstantSearchDialog(appState: FileExplorerState, onDismiss: () -> Unit) {
     val context = LocalContext.current
@@ -325,8 +414,12 @@ fun InstantSearchDialog(appState: FileExplorerState, onDismiss: () -> Unit) {
     var query by remember { mutableStateOf("") }
     var hits by remember { mutableStateOf<List<RustOps.OpEvent.Hit>>(emptyList()) }
     var indexing by remember { mutableStateOf(true) }
+    var searching by remember { mutableStateOf(false) }
     var scanId by remember { mutableStateOf(0L) }
+    var selectedIndex by remember { mutableStateOf(0) }
     val root = remember { currentRootPath(appState) }
+    val listState = rememberLazyListState()
+    val focusRequester = remember { FocusRequester() }
 
     DisposableEffect(Unit) {
         onDispose { if (scanId != 0L) RustOps.close(scanId) }
@@ -349,26 +442,57 @@ fun InstantSearchDialog(appState: FileExplorerState, onDismiss: () -> Unit) {
             indexing = false
         }
     }
-    LaunchedEffect(query, scanId, indexing) {
-        if (query.isBlank() || scanId == 0L) {
+    LaunchedEffect(Unit) { focusRequester.requestFocus() }
+
+    fun openHit(hit: RustOps.OpEvent.Hit) {
+        onDismiss()
+        scope.launch { openPath(context, appState, hit.path) }
+    }
+
+    // Everything-style live search: every keystroke (50 ms debounce)
+    // starts a Rust index query and results stream in as they are found.
+    // Previous hits stay on screen while the new query runs, superseded
+    // search sessions are closed in `finally`, and late batches belonging
+    // to an older query are dropped by the generation check (`q == query`).
+    LaunchedEffect(query, scanId) {
+        val q = query
+        if (q.isBlank()) {
             hits = emptyList()
+            selectedIndex = 0
+            searching = false
             return@LaunchedEffect
         }
-        delay(120)
-        val sid = withContext(Dispatchers.IO) { RustOps.search(scanId, query, "fuzzy", 200) }
-        if (sid == 0L) return@LaunchedEffect
-        val found = mutableListOf<RustOps.OpEvent.Hit>()
-        RustOps.events(sid).collect { ev ->
-            when (ev) {
-                is RustOps.OpEvent.Hit -> found.add(ev)
-                is RustOps.OpEvent.Done, is RustOps.OpEvent.Error -> Unit
-                else -> Unit
-            }
-            if (ev is RustOps.OpEvent.Done || ev is RustOps.OpEvent.Error) {
-                withContext(Dispatchers.Main) { hits = found }
-            }
+        if (scanId == 0L) return@LaunchedEffect
+        delay(50)
+        searching = true
+        val sid = withContext(Dispatchers.IO) { RustOps.search(scanId, q, "everything", 500) }
+        if (sid == 0L) {
+            searching = false
+            return@LaunchedEffect
         }
-        RustOps.close(sid)
+        try {
+            val found = mutableListOf<RustOps.OpEvent.Hit>()
+            RustOps.events(sid).collect { ev ->
+                when (ev) {
+                    is RustOps.OpEvent.Hit -> {
+                        found.add(ev)
+                        if (q == query) {
+                            hits = found.toList()
+                            if (selectedIndex > found.lastIndex) selectedIndex = 0
+                        }
+                    }
+                    is RustOps.OpEvent.Done, is RustOps.OpEvent.Error -> {
+                        if (q == query) searching = false
+                    }
+                    else -> Unit
+                }
+            }
+        } finally {
+            RustOps.close(sid)
+        }
+    }
+    LaunchedEffect(hits.size) {
+        if (selectedIndex > hits.lastIndex) selectedIndex = 0
     }
 
     AlertDialog(
@@ -380,37 +504,98 @@ fun InstantSearchDialog(appState: FileExplorerState, onDismiss: () -> Unit) {
                 Spacer(Modifier.height(8.dp))
                 OutlinedTextField(
                     value = query,
-                    onValueChange = { query = it },
+                    onValueChange = {
+                        query = it
+                        selectedIndex = 0
+                    },
                     label = { Text(stringResource(R.string.dex_search_hint)) },
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .focusRequester(focusRequester)
+                        .onPreviewKeyEvent { ev ->
+                            if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                            when (ev.key) {
+                                Key.DirectionDown -> {
+                                    if (hits.isNotEmpty()) {
+                                        selectedIndex = (selectedIndex + 1).coerceAtMost(hits.lastIndex)
+                                        scope.launch { listState.animateScrollToItem(selectedIndex) }
+                                    }
+                                    true
+                                }
+                                Key.DirectionUp -> {
+                                    if (hits.isNotEmpty()) {
+                                        selectedIndex = (selectedIndex - 1).coerceAtLeast(0)
+                                        scope.launch { listState.animateScrollToItem(selectedIndex) }
+                                    }
+                                    true
+                                }
+                                Key.Enter, Key.NumPadEnter -> {
+                                    hits.getOrNull(selectedIndex)?.let { openHit(it) }
+                                    true
+                                }
+                                Key.Escape -> {
+                                    if (query.isNotEmpty()) {
+                                        query = ""
+                                        true
+                                    } else {
+                                        onDismiss()
+                                        true
+                                    }
+                                }
+                                else -> false
+                            }
+                        },
+                )
+                Text(
+                    "ext:pdf · size:>10mb · dm:7days · path:folder · type:folder · !draft · a | b",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Spacer(Modifier.height(8.dp))
-                if (indexing) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (indexing) {
                         CircularProgressIndicator(Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
                         Text(stringResource(R.string.dex_indexing))
+                    } else if (query.isNotBlank()) {
+                        Text(
+                            if (hits.size >= 500) "500+ results" else "${hits.size} results",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        if (searching) {
+                            Spacer(Modifier.width(8.dp))
+                            CircularProgressIndicator(Modifier.size(12.dp))
+                        }
                     }
                 }
-                LazyColumn(modifier = Modifier.height(360.dp)) {
-                    items(hits, key = { it.path }) { hit ->
+                LazyColumn(state = listState, modifier = Modifier.height(360.dp)) {
+                    itemsIndexed(hits, key = { _, hit -> hit.path }) { index, hit ->
+                        val selected = index == selectedIndex
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable {
-                                    onDismiss()
-                                    scope.launch { openPath(context, appState, hit.path) }
-                                }
-                                .padding(vertical = 6.dp)
+                                .background(
+                                    if (selected) MaterialTheme.colorScheme.secondaryContainer
+                                    else Color.Transparent
+                                )
+                                .combinedClickable(
+                                    onClick = { selectedIndex = index },
+                                    onDoubleClick = { openHit(hit) },
+                                )
+                                .padding(horizontal = 8.dp, vertical = 6.dp),
                         ) {
-                            Text(hit.name, fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold)
+                            Text(
+                                highlightedSearchName(hit.name, query),
+                                fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
+                            )
                             Text(hit.path, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         HorizontalDivider()
                     }
                 }
-                if (!indexing && hits.isEmpty() && query.isNotBlank()) {
+                if (!indexing && !searching && hits.isEmpty() && query.isNotBlank()) {
                     Text(stringResource(R.string.dex_no_results))
                 }
             }
@@ -419,6 +604,7 @@ fun InstantSearchDialog(appState: FileExplorerState, onDismiss: () -> Unit) {
         dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.dex_close)) } },
     )
 }
+
 
 @Composable
 fun ContentSearchDialog(appState: FileExplorerState, onDismiss: () -> Unit) {

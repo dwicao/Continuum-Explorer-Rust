@@ -839,6 +839,451 @@ fn fuzzy_score(query: &str, text: &str) -> Option<f32> {
     Some((density * 0.7 + prefix_bonus).min(1.0))
 }
 
+
+// ---------------------------------------------------------------------------
+// Everything-style query engine (mode = "everything").
+//
+// Grammar (voidtools Everything compatible subset):
+//   query := group ( "|" group )*           // OR
+//   group := term ( SPACE term )*           // AND
+//   term  := [ "!" ] ( word | "quoted phrase" | func ":" value )
+// Function terms: ext:<a,b>, path:<text>, size:<cond>, dm:<cond>,
+// type:file|folder. Plain words match substrings of the name (falling back
+// to the path) and support `*`/`?` wildcards. Unknown `foo:` prefixes are
+// treated as plain text. Dates are evaluated in UTC.
+// ---------------------------------------------------------------------------
+
+const DAY_MS: i64 = 86_400_000;
+
+#[derive(Debug, Clone, PartialEq)]
+enum SizeCond {
+    Gt(u64),
+    Ge(u64),
+    Lt(u64),
+    Le(u64),
+    Eq(u64),
+    Range(u64, u64),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum DmCond {
+    Day(i64),
+    GtDay(i64),
+    GeDay(i64),
+    LtDay(i64),
+    LeDay(i64),
+    WithinLast(i64),
+    Range(i64, i64),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum TermKind {
+    Text(String),
+    Ext(Vec<String>),
+    Path(String),
+    Size(SizeCond),
+    Dm(DmCond),
+    TypeDir(bool),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct QueryTerm {
+    negated: bool,
+    kind: TermKind,
+}
+
+fn flush_query_token(
+    token: &mut String,
+    groups: &mut Vec<Vec<QueryTerm>>,
+    now_ms: i64,
+) {
+    let t = token.trim();
+    if !t.is_empty() {
+        let term = parse_query_term(t, now_ms);
+        if let Some(group) = groups.last_mut() {
+            group.push(term);
+        }
+    }
+    token.clear();
+}
+
+/// Parse an Everything-style query into OR groups of AND terms.
+fn parse_everything_query(query: &str, now_ms: i64) -> Vec<Vec<QueryTerm>> {
+    let mut groups: Vec<Vec<QueryTerm>> = vec![Vec::new()];
+    let mut token = String::new();
+    let mut in_quotes = false;
+    for ch in query.chars() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            '|' if !in_quotes => {
+                flush_query_token(&mut token, &mut groups, now_ms);
+                groups.push(Vec::new());
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                flush_query_token(&mut token, &mut groups, now_ms)
+            }
+            _ => token.push(ch),
+        }
+    }
+    flush_query_token(&mut token, &mut groups, now_ms);
+    groups.retain(|g| !g.is_empty());
+    groups
+}
+
+fn parse_query_term(raw: &str, now_ms: i64) -> QueryTerm {
+    let (negated, body) = match raw.strip_prefix('!') {
+        Some(rest) if !rest.is_empty() => (true, rest),
+        _ => (false, raw),
+    };
+    let lower = body.to_lowercase();
+    let mk = |kind: TermKind| QueryTerm { negated, kind };
+
+    if let Some(rest) = lower.strip_prefix("ext:") {
+        let exts: Vec<String> = rest
+            .split([',', ';'])
+            .map(|e| e.trim().trim_start_matches('.').to_string())
+            .filter(|e| !e.is_empty())
+            .collect();
+        if !exts.is_empty() {
+            return mk(TermKind::Ext(exts));
+        }
+    }
+    if let Some(rest) = lower.strip_prefix("path:") {
+        let rest = rest.trim();
+        if !rest.is_empty() {
+            return mk(TermKind::Path(rest.to_string()));
+        }
+    }
+    if let Some(rest) = lower.strip_prefix("size:") {
+        if let Some(cond) = parse_size_cond(rest) {
+            return mk(TermKind::Size(cond));
+        }
+    }
+    if let Some(rest) = lower.strip_prefix("dm:") {
+        if let Some(cond) = parse_dm_cond(rest, now_ms) {
+            return mk(TermKind::Dm(cond));
+        }
+    }
+    if let Some(rest) = lower.strip_prefix("type:") {
+        return match rest.trim() {
+            "folder" | "dir" | "directory" => mk(TermKind::TypeDir(true)),
+            "file" => mk(TermKind::TypeDir(false)),
+            _ => mk(TermKind::Text(lower)),
+        };
+    }
+    if let Some(rest) = body.strip_prefix("*.") {
+        let ext = rest.trim().to_lowercase();
+        if !ext.is_empty() && !ext.contains('*') && !ext.contains('?') {
+            return mk(TermKind::Ext(vec![ext]));
+        }
+    }
+    mk(TermKind::Text(lower))
+}
+
+fn parse_size_value(s: &str) -> Option<u64> {
+    let s = s.trim().to_lowercase();
+    let (num, mult): (&str, u64) = if let Some(n) = s.strip_suffix("tb") {
+        (n, 1024u64.pow(4))
+    } else if let Some(n) = s.strip_suffix("gb") {
+        (n, 1024u64.pow(3))
+    } else if let Some(n) = s.strip_suffix("mb") {
+        (n, 1024u64.pow(2))
+    } else if let Some(n) = s.strip_suffix("kb") {
+        (n, 1024)
+    } else if let Some(n) = s.strip_suffix('b') {
+        (n, 1)
+    } else if let Some(n) = s.strip_suffix('t') {
+        (n, 1024u64.pow(4))
+    } else if let Some(n) = s.strip_suffix('g') {
+        (n, 1024u64.pow(3))
+    } else if let Some(n) = s.strip_suffix('m') {
+        (n, 1024u64.pow(2))
+    } else if let Some(n) = s.strip_suffix('k') {
+        (n, 1024)
+    } else {
+        (s.as_str(), 1)
+    };
+    let v: f64 = num.trim().parse().ok()?;
+    if v < 0.0 || !v.is_finite() {
+        return None;
+    }
+    Some((v * mult as f64).round() as u64)
+}
+
+fn parse_size_cond(s: &str) -> Option<SizeCond> {
+    let s = s.trim();
+    if let Some((a, b)) = s.split_once("..") {
+        let lo = parse_size_value(a)?;
+        let hi = parse_size_value(b)?;
+        return Some(SizeCond::Range(lo.min(hi), lo.max(hi)));
+    }
+    let (op, rest) = if let Some(r) = s.strip_prefix(">=") {
+        (">=", r)
+    } else if let Some(r) = s.strip_prefix("<=") {
+        ("<=", r)
+    } else if let Some(r) = s.strip_prefix('>') {
+        (">", r)
+    } else if let Some(r) = s.strip_prefix('<') {
+        ("<", r)
+    } else if let Some(r) = s.strip_prefix('=') {
+        ("=", r)
+    } else {
+        ("=", s)
+    };
+    let v = parse_size_value(rest)?;
+    Some(match op {
+        ">=" => SizeCond::Ge(v),
+        "<=" => SizeCond::Le(v),
+        ">" => SizeCond::Gt(v),
+        "<" => SizeCond::Lt(v),
+        _ => SizeCond::Eq(v),
+    })
+}
+
+/// Howard Hinnant's days_from_civil; returns epoch ms at UTC midnight.
+fn civil_to_epoch_ms(y: i64, m: u32, d: u32) -> Option<i64> {
+    let y_adj = if m <= 2 { y - 1 } else { y };
+    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
+    let yoe = y_adj - era * 400;
+    let mp = if m > 2 { (m - 3) as i64 } else { (m + 9) as i64 };
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * DAY_MS)
+}
+
+fn parse_dm_day(s: &str) -> Option<i64> {
+    let s = s.trim();
+    if s.len() == 4 && s.chars().all(|c| c.is_ascii_digit()) {
+        let y: i64 = s.parse().ok()?;
+        return civil_to_epoch_ms(y, 1, 1);
+    }
+    let parts: Vec<&str> = s.split(['-', '/']).collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let y: i64 = parts[0].parse().ok()?;
+    let m: u32 = parts[1].parse().ok()?;
+    let d: u32 = parts[2].parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    civil_to_epoch_ms(y, m, d)
+}
+
+/// End (exclusive) of the period a bare date/year denotes: next day for a
+/// full date, next Jan 1 for a bare year.
+fn dm_period_end(s: &str, start_ms: i64) -> i64 {
+    let s = s.trim();
+    if s.len() == 4 {
+        if let Ok(y) = s.parse::<i64>() {
+            if let Some(next) = civil_to_epoch_ms(y + 1, 1, 1) {
+                return next;
+            }
+        }
+    }
+    start_ms + DAY_MS
+}
+
+fn parse_dm_within(s: &str, now_ms: i64) -> Option<DmCond> {
+    let num_end = s.find(|c: char| !c.is_ascii_digit())?;
+    if num_end == 0 {
+        return None;
+    }
+    let n: i64 = s[..num_end].parse().ok()?;
+    let unit_ms: i64 = match s[num_end..].trim() {
+        "second" | "seconds" | "sec" | "secs" | "s" => 1_000,
+        "minute" | "minutes" | "min" | "mins" | "m" => 60_000,
+        "hour" | "hours" | "h" => 3_600_000,
+        "day" | "days" | "d" => DAY_MS,
+        "week" | "weeks" | "w" => 604_800_000,
+        "month" | "months" => 2_592_000_000,
+        "year" | "years" | "y" => 31_536_000_000,
+        _ => return None,
+    };
+    Some(DmCond::WithinLast(now_ms - n.checked_mul(unit_ms)?))
+}
+
+fn parse_dm_cond(s: &str, now_ms: i64) -> Option<DmCond> {
+    let s = s.trim().to_lowercase();
+    let today_start = now_ms.div_euclid(DAY_MS) * DAY_MS;
+    match s.as_str() {
+        "today" => return Some(DmCond::Day(today_start)),
+        "yesterday" => return Some(DmCond::Day(today_start - DAY_MS)),
+        _ => {}
+    }
+    if let Some(cond) = parse_dm_within(&s, now_ms) {
+        return Some(cond);
+    }
+    if let Some((a, b)) = s.split_once("..") {
+        let lo = parse_dm_day(a)?;
+        let hi = parse_dm_day(b)?;
+        return Some(DmCond::Range(lo, dm_period_end(b, hi)));
+    }
+    let (op, rest) = if let Some(r) = s.strip_prefix(">=") {
+        (">=", r)
+    } else if let Some(r) = s.strip_prefix("<=") {
+        ("<=", r)
+    } else if let Some(r) = s.strip_prefix('>') {
+        (">", r)
+    } else if let Some(r) = s.strip_prefix('<') {
+        ("<", r)
+    } else if let Some(r) = s.strip_prefix('=') {
+        ("=", r)
+    } else {
+        ("=", s.as_str())
+    };
+    let day = parse_dm_day(rest)?;
+    Some(match op {
+        ">" => DmCond::GtDay(day),
+        ">=" => DmCond::GeDay(day),
+        "<" => DmCond::LtDay(day),
+        "<=" => DmCond::LeDay(day),
+        _ => {
+            if rest.trim().len() == 4 {
+                DmCond::Range(day, dm_period_end(rest, day))
+            } else {
+                DmCond::Day(day)
+            }
+        }
+    })
+}
+
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_pi, mut star_ti) = (usize::MAX, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = pi;
+            star_ti = ti;
+            pi += 1;
+        } else if star_pi != usize::MAX {
+            pi = star_pi + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn eval_query_term(
+    kind: &TermKind,
+    entry: &ScanEntry,
+    name_lower: &str,
+    path_lower: &str,
+) -> Option<f32> {
+    match kind {
+        TermKind::Text(term) => {
+            if term.contains('*') || term.contains('?') {
+                if glob_match(term, name_lower) {
+                    Some(0.9)
+                } else if glob_match(term, path_lower) {
+                    Some(0.5)
+                } else {
+                    None
+                }
+            } else if name_lower.contains(term.as_str()) {
+                Some(1.0)
+            } else if path_lower.contains(term.as_str()) {
+                Some(0.6)
+            } else {
+                None
+            }
+        }
+        TermKind::Ext(exts) => {
+            let ext = name_lower.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+            if !ext.is_empty() && exts.iter().any(|e| e == ext) {
+                Some(0.5)
+            } else {
+                None
+            }
+        }
+        TermKind::Path(needle) => {
+            if path_lower.contains(needle.as_str()) {
+                Some(0.5)
+            } else {
+                None
+            }
+        }
+        TermKind::TypeDir(is_dir) => {
+            if entry.is_dir == *is_dir {
+                Some(0.3)
+            } else {
+                None
+            }
+        }
+        TermKind::Size(cond) => {
+            if entry.size < 0 {
+                return None;
+            }
+            let size = entry.size as u64;
+            let ok = match cond {
+                SizeCond::Gt(v) => size > *v,
+                SizeCond::Ge(v) => size >= *v,
+                SizeCond::Lt(v) => size < *v,
+                SizeCond::Le(v) => size <= *v,
+                SizeCond::Eq(v) => size == *v,
+                SizeCond::Range(lo, hi) => size >= *lo && size <= *hi,
+            };
+            if ok { Some(0.3) } else { None }
+        }
+        TermKind::Dm(cond) => {
+            let m = entry.mtime_ms;
+            let ok = match cond {
+                DmCond::Day(start) => m >= *start && m < start + DAY_MS,
+                DmCond::GtDay(start) => m >= start + DAY_MS,
+                DmCond::GeDay(start) => m >= *start,
+                DmCond::LtDay(start) => m < *start,
+                DmCond::LeDay(start) => m < start + DAY_MS,
+                DmCond::WithinLast(after) => m > *after,
+                DmCond::Range(lo, hi) => m >= *lo && m < *hi,
+            };
+            if ok { Some(0.3) } else { None }
+        }
+    }
+}
+
+/// Score for one entry against the parsed query; None when no OR group
+/// matches (all positive terms present, no negated term present).
+fn entry_score(groups: &[Vec<QueryTerm>], entry: &ScanEntry) -> Option<f32> {
+    let name_lower = entry.name.to_lowercase();
+    let path_lower = entry.path.to_lowercase();
+    let mut best: Option<f32> = None;
+    for group in groups {
+        let mut score = 0.0f32;
+        let mut ok = true;
+        for term in group {
+            let hit = eval_query_term(&term.kind, entry, &name_lower, &path_lower);
+            match (term.negated, hit) {
+                (true, Some(_)) => {
+                    ok = false;
+                    break;
+                }
+                (true, None) => {}
+                (false, None) => {
+                    ok = false;
+                    break;
+                }
+                (false, Some(s)) => score += s,
+            }
+        }
+        if ok {
+            best = Some(best.map_or(score, |b| b.max(score)));
+        }
+    }
+    best
+}
+
 fn run_search(session: &Session, scan_id: u64, query: &str, mode: &str, limit: usize) {
     let Some(source) = get_session(scan_id) else {
         session.fail("search source session missing".into());
@@ -849,32 +1294,54 @@ fn run_search(session: &Session, scan_id: u64, query: &str, mode: &str, limit: u
         .lock()
         .map(|g| g.clone())
         .unwrap_or_default();
-    let q = query.to_lowercase();
     let mut hits: Vec<(f32, ScanEntry)> = Vec::new();
-    for entry in &entries {
-        if !session.wait_if_paused() {
-            session.fail("cancelled".into());
-            return;
-        }
-        let score = if mode == "substring" {
-            if entry.name.to_lowercase().contains(&q) {
-                Some(1.0)
-            } else if entry.path.to_lowercase().contains(&q) {
-                Some(0.6)
-            } else {
-                None
+    if mode == "everything" {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let groups = parse_everything_query(query, now_ms);
+        for entry in &entries {
+            if !session.wait_if_paused() {
+                session.fail("cancelled".into());
+                return;
             }
-        } else {
-            fuzzy_score(query, &entry.name).map(|s| {
-                let path_bonus = fuzzy_score(query, &entry.path).unwrap_or(0.0) * 0.15;
-                (s + path_bonus).min(1.0)
-            })
-        };
-        if let Some(score) = score {
-            hits.push((score, entry.clone()));
+            if let Some(score) = entry_score(&groups, entry) {
+                hits.push((score, entry.clone()));
+            }
+        }
+    } else {
+        let q = query.to_lowercase();
+        for entry in &entries {
+            if !session.wait_if_paused() {
+                session.fail("cancelled".into());
+                return;
+            }
+            let score = if mode == "substring" {
+                if entry.name.to_lowercase().contains(&q) {
+                    Some(1.0)
+                } else if entry.path.to_lowercase().contains(&q) {
+                    Some(0.6)
+                } else {
+                    None
+                }
+            } else {
+                fuzzy_score(query, &entry.name).map(|s| {
+                    let path_bonus = fuzzy_score(query, &entry.path).unwrap_or(0.0) * 0.15;
+                    (s + path_bonus).min(1.0)
+                })
+            };
+            if let Some(score) = score {
+                hits.push((score, entry.clone()));
+            }
         }
     }
-    hits.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    hits.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.1.name.to_lowercase().cmp(&b.1.name.to_lowercase()))
+            .then_with(|| a.1.path.cmp(&b.1.path))
+    });
     let mut emitted: u64 = 0;
     for (score, entry) in hits.iter().take(limit.max(1)) {
         emitted += 1;
@@ -1430,4 +1897,122 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&filedir);
     }
+    // -- Everything-style query engine -------------------------------------
+
+    fn qentry(name: &str, path: &str, is_dir: bool, size: i64, mtime_ms: i64) -> ScanEntry {
+        ScanEntry {
+            path: path.to_string(),
+            name: name.to_string(),
+            is_dir,
+            size,
+            mtime_ms,
+        }
+    }
+
+    fn qwins(query: &str, entry: &ScanEntry, now_ms: i64) -> bool {
+        let groups = parse_everything_query(query, now_ms);
+        entry_score(&groups, entry).is_some()
+    }
+
+    #[test]
+    fn everything_and_or_not_terms() {
+        let now = civil_to_epoch_ms(2024, 6, 15).unwrap() + 12 * 3_600_000;
+        let inv = qentry(
+            "Invoice 2026.pdf",
+            "/sdcard/Documents/Invoice 2026.pdf",
+            false,
+            100,
+            now,
+        );
+        assert!(qwins("invoice 2026", &inv, now));
+        assert!(qwins("INVOICE", &inv, now));
+        assert!(!qwins("invoice 2025", &inv, now));
+        assert!(qwins("receipt | invoice", &inv, now));
+        assert!(!qwins("receipt | bill", &inv, now));
+        assert!(qwins("invoice !draft", &inv, now));
+        let draft = qentry(
+            "invoice draft.pdf",
+            "/sdcard/invoice draft.pdf",
+            false,
+            100,
+            now,
+        );
+        assert!(!qwins("invoice !draft", &draft, now));
+        assert!(qwins("!draft", &inv, now));
+        assert!(!qwins("!draft", &draft, now));
+        // Quoted phrase is one substring term, word order matters.
+        let scattered = qentry(
+            "report quarterly.txt",
+            "/sdcard/report quarterly.txt",
+            false,
+            1,
+            now,
+        );
+        assert!(qwins("quarterly report", &scattered, now));
+        assert!(!qwins("\"quarterly report\"", &scattered, now));
+        assert!(qwins("\"report quarterly\"", &scattered, now));
+        assert!(!qwins("", &inv, now));
+    }
+
+    #[test]
+    fn everything_ext_size_type_path_terms() {
+        let now = civil_to_epoch_ms(2024, 6, 15).unwrap();
+        let mb = 1024 * 1024i64;
+        let big = qentry("movie.MP4", "/sdcard/Videos/movie.MP4", false, 20 * mb, now);
+        assert!(qwins("ext:mp4", &big, now));
+        assert!(qwins("*.mp4", &big, now));
+        assert!(qwins("ext:mp4,mkv", &big, now));
+        assert!(!qwins("ext:mkv", &big, now));
+        assert!(qwins("size:>10mb", &big, now));
+        assert!(!qwins("size:>20mb", &big, now));
+        assert!(qwins("size:>=20mb", &big, now));
+        assert!(qwins("size:10mb..30mb", &big, now));
+        assert!(!qwins("size:<1mb", &big, now));
+        assert!(qwins("path:videos", &big, now));
+        assert!(!qwins("path:music", &big, now));
+        assert!(qwins("type:file", &big, now));
+        assert!(!qwins("type:folder", &big, now));
+
+        let dir = qentry("Videos", "/sdcard/Videos", true, 0, now);
+        assert!(qwins("type:folder", &dir, now));
+        assert!(!qwins("ext:mp4", &dir, now));
+        // Unknown size value degrades to a text term (no crash, no match).
+        assert!(!qwins("size:huge", &big, now));
+    }
+
+    #[test]
+    fn everything_dm_terms() {
+        let day = DAY_MS;
+        let now = civil_to_epoch_ms(2024, 6, 15).unwrap() + 12 * 3_600_000;
+        let today_early = qentry("a.txt", "/a.txt", false, 1, now - 11 * 3_600_000);
+        let yesterday = qentry("b.txt", "/b.txt", false, 1, now - day - 3_600_000);
+        let three_days = qentry("c.txt", "/c.txt", false, 1, now - 3 * day);
+        let nine_days = qentry("d.txt", "/d.txt", false, 1, now - 9 * day);
+        assert!(qwins("dm:today", &today_early, now));
+        assert!(!qwins("dm:today", &yesterday, now));
+        assert!(qwins("dm:yesterday", &yesterday, now));
+        assert!(qwins("dm:7days", &three_days, now));
+        assert!(!qwins("dm:7days", &nine_days, now));
+        assert!(qwins("dm:>2024-06-14", &today_early, now));
+        assert!(!qwins("dm:>2024-06-14", &yesterday, now));
+        assert!(qwins("dm:<2024-06-15", &yesterday, now));
+        assert!(qwins("dm:2024", &today_early, now));
+        let next_year = qentry("e.txt", "/e.txt", false, 1, civil_to_epoch_ms(2025, 1, 1).unwrap());
+        assert!(!qwins("dm:2024", &next_year, now));
+        assert!(qwins("dm:2024-06-01..2024-06-30", &today_early, now));
+        assert!(!qwins("dm:2024-06-01..2024-06-30", &next_year, now));
+    }
+
+    #[test]
+    fn everything_wildcards_and_unknown_prefix() {
+        let now = civil_to_epoch_ms(2024, 6, 15).unwrap();
+        let photo = qentry("photo1.jpg", "/sdcard/photo1.jpg", false, 1, now);
+        assert!(qwins("photo?.jpg", &photo, now));
+        assert!(!qwins("photo?.png", &photo, now));
+        assert!(qwins("ph*.jpg", &photo, now));
+        assert!(!qwins("ph*.gif", &photo, now));
+        let note = qentry("note:todo.txt", "/sdcard/note:todo.txt", false, 1, now);
+        assert!(qwins("note:todo", &note, now));
+    }
+
 }

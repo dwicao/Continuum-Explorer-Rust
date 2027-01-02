@@ -554,7 +554,7 @@ class FileExplorerState(
             withContext(Dispatchers.Main) {
                 isSearchMode = true
                 isLoading = true
-                files = emptyList() // Clear previous results immediately
+                // Keep previous results visible while re-searching (stale-while-revalidate).
                 val key = getCurrentStorageKey()
                 folderConfigs.resolveViewMode(key, libraryItem)
                 folderConfigs.resolveSortParams(key)

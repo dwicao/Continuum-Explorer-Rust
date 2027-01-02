@@ -89,8 +89,16 @@ CI on the release `.so`).
 
 ## Pilar map (what shipped in wave 4)
 
-1. **Instant search** — `InstantSearchDialog` (Ctrl+P): background Rust scan
-   of the current folder, fuzzy/substring search sessions over the retained
+1. **Instant search** — `InstantSearchDialog` (Ctrl+P): Everything-style live
+   search over the persisted Rust index (wave 6): results stream in per
+   keystroke (50 ms debounce, stale hits stay visible, superseded sessions
+   closed), with the voidtools query syntax — space=AND, `|`=OR, `!`=NOT,
+   wildcards, quoted phrases, `ext:`/`size:`/`dm:`/`path:`/`type:` — parsed
+   and matched in Rust (`mode="everything"` in `continuum-fs::ops`), matched
+   substrings highlighted in the UI, result count in the status line, and
+   ↑/↓+Enter keyboard navigation. The main TopBar search box re-runs live
+   (300 ms debounce) once a search has been submitted. Substring/fuzzy modes
+   remain for other callers.
    scan. **Content search** — line grep with snippets (`ContentSearchDialog`).
 2. **Disk analyzer** — scan + slice-treemap canvas with drill-down and
    delete-from-graph (`DiskAnalyzerDialog`).

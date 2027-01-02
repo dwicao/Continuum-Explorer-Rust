@@ -1,11 +1,11 @@
 {
   "versionName": "10.1",
-  "versionCode": 56,
-  "tag": "v10.1-rust4",
-  "apkUrl": "https://github.com/dwicao/Continuum-Explorer-Rust/releases/download/v10.1-rust4/continuum-explorer-10.1-arm64-v8a-aosp-testkey-signed.apk",
-  "sha256": "b614a52431ff11986ef4fd9b9af98e27ff7784577e5c5bc5671c41eefc3c6f66",
-  "size": 18436882,
-  "releaseNotes": "Wave 4 DeX desktop roadmap. Wave 5 (versionCode 57 / v10.1-rust5) is the current release.",
+  "versionCode": 57,
+  "tag": "v10.1-rust5",
+  "apkUrl": "https://github.com/dwicao/Continuum-Explorer-Rust/releases/download/v10.1-rust5/continuum-explorer-10.1-arm64-v8a-aosp-testkey-signed.apk",
+  "sha256": "027b9741a2b284dbbeb59ba46882a2cb1d3882850d23dcd6b6b520cf3d53c395",
+  "size": 19960594,
+  "releaseNotes": "Wave 5: updater diagnostics, persistent index, Rust SMB, download IPC client, UI parity, installed apps + archive write. Wave 6 (versionCode 58 / v10.1-rust6) adds Everything-style live instant search.",
   "publishedAt": "2027-01-02",
   "minVersionCode": 0
 }
