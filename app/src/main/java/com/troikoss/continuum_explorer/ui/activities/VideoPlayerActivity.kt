@@ -174,6 +174,30 @@ private fun SubtitleStyle.getLabelRes(): Int = when (this) {
     SubtitleStyle.BAR -> R.string.subtitle_style_bar
 }
 
+/** Fractional view height for [size]; the value applied to the SubtitleView. */
+internal fun subtitleTextFraction(size: SubtitleFontSize): Float =
+    SubtitleView.DEFAULT_TEXT_SIZE_FRACTION * size.scale
+
+/** Caption style for [style], as applied to the PlayerView subtitle view. */
+internal fun subtitleCaptionStyle(style: SubtitleStyle): CaptionStyleCompat = when (style) {
+    SubtitleStyle.SHADOW -> CaptionStyleCompat(
+        AndroidColor.WHITE,
+        AndroidColor.TRANSPARENT,
+        AndroidColor.TRANSPARENT,
+        CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW,
+        AndroidColor.BLACK,
+        null
+    )
+    SubtitleStyle.BAR -> CaptionStyleCompat(
+        AndroidColor.WHITE,
+        AndroidColor.BLACK,
+        AndroidColor.TRANSPARENT,
+        CaptionStyleCompat.EDGE_TYPE_NONE,
+        AndroidColor.BLACK,
+        null
+    )
+}
+
 private fun SubtitleFontSize.getLabelRes(): Int = when (this) {
     SubtitleFontSize.EXTRA_BIG -> R.string.subtitle_size_extra_big
     SubtitleFontSize.BIG -> R.string.subtitle_size_big
@@ -249,6 +273,11 @@ fun VideoPlayerScreen(
     var optionsScreen       by remember { mutableStateOf("MAIN") }
     var subtitleStyle       by remember { mutableStateOf(SettingsManager.subtitleStyle.value) }
     var subtitleFontSize    by remember { mutableStateOf(SettingsManager.subtitleFontSize.value) }
+    // Last pair actually pushed to the SubtitleView (wave 10): lets the
+    // AndroidView update block re-apply idempotently without resetting
+    // the current cue on every recomposition.
+    var lastAppliedSubtitleStyle by remember { mutableStateOf<SubtitleStyle?>(null) }
+    var lastAppliedSubtitleSize by remember { mutableStateOf<SubtitleFontSize?>(null) }
 
     // ── Volume ──────────────────────────────────────────────────────────────
     var volume by remember { mutableFloatStateOf(1f) }
@@ -351,30 +380,26 @@ fun VideoPlayerScreen(
         playerViewRef?.resizeMode = resizeMode.value
     }
 
-    // ── Apply subtitle style ────────────────────────────────────────────────
-    LaunchedEffect(playerViewRef, subtitleStyle, subtitleFontSize) {
-        playerViewRef?.let { pv ->
-            val style = when (subtitleStyle) {
-                SubtitleStyle.SHADOW -> CaptionStyleCompat(
-                    AndroidColor.WHITE,
-                    AndroidColor.TRANSPARENT,
-                    AndroidColor.TRANSPARENT,
-                    CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW,
-                    AndroidColor.BLACK,
-                    null
-                )
-                SubtitleStyle.BAR -> CaptionStyleCompat(
-                    AndroidColor.WHITE,
-                    AndroidColor.BLACK,
-                    AndroidColor.TRANSPARENT,
-                    CaptionStyleCompat.EDGE_TYPE_NONE,
-                    AndroidColor.BLACK,
-                    null
-                )
-            }
-            pv.subtitleView?.setStyle(style)
-            pv.subtitleView?.setFractionalTextSize(SubtitleView.DEFAULT_TEXT_SIZE_FRACTION * subtitleFontSize.scale)
+    // ── Apply subtitle style + size ─────────────────────────────────────────
+    // setApplyEmbeddedFontSizes(false) is the actual fix (wave 10): ASS/SSA
+    // cues carry embedded font sizes which media3 applies in preference to
+    // the view's fractional size while embedded styles are enabled, so the
+    // size menu previously had no visible effect on such tracks.
+    fun applySubtitleAppearance(pv: PlayerView) {
+        val sv = pv.subtitleView ?: return
+        if (lastAppliedSubtitleStyle != subtitleStyle) {
+            sv.setStyle(subtitleCaptionStyle(subtitleStyle))
+            lastAppliedSubtitleStyle = subtitleStyle
         }
+        if (lastAppliedSubtitleSize != subtitleFontSize) {
+            sv.setApplyEmbeddedFontSizes(false)
+            sv.setFractionalTextSize(subtitleTextFraction(subtitleFontSize))
+            lastAppliedSubtitleSize = subtitleFontSize
+            sv.requestLayout()
+        }
+    }
+    LaunchedEffect(playerViewRef, subtitleStyle, subtitleFontSize) {
+        playerViewRef?.let { applySubtitleAppearance(it) }
     }
 
     // ── Load sibling videos ─────────────────────────────────────────────────
@@ -616,6 +641,7 @@ fun VideoPlayerScreen(
                     },
                     update = { pv ->
                         pv.resizeMode = resizeMode.value
+                        applySubtitleAppearance(pv)
                     },
                     modifier = Modifier.fillMaxSize()
                 )
