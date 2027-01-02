@@ -2,6 +2,7 @@ package com.troikoss.continuum_explorer.managers
 
 import android.content.Context
 import android.os.Environment
+import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -11,6 +12,11 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import java.io.File
 import java.security.MessageDigest
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * App-lifetime owner of the persistent Rust search index (wave 7).
@@ -24,7 +30,16 @@ import java.security.MessageDigest
  *
  * One session per storage root; the primary external-storage root starts
  * automatically, other roots (SD cards, USB) start on demand via [ensure].
- * UI observes [stateFlow] for progress/ready indicators.
+ * UI observes [stateFlow] for progress/ready indicators and
+ * [sessionFlow] for the live session id.
+ *
+ * Wave 8 hardening (after on-device reports of endless "indexing" with
+ * no results): [ensureSession] waiters block on a latch until the opener
+ * returns instead of observing a transient sessionId=0, the event
+ * collector reopens the session once if its stream ends without reaching
+ * Ready, and every state transition is recorded as a persisted
+ * diagnostic line ([diagnostics]) so failures are visible in the UI
+ * instead of failing silently.
  */
 object IndexManager {
 
@@ -49,6 +64,8 @@ object IndexManager {
         @Volatile
         var opened: Boolean = false
 
+        val sessionIdFlow = MutableStateFlow(0L)
+        val latch = CountDownLatch(1)
         val state = MutableStateFlow<IndexState>(IndexState.Starting)
     }
 
@@ -58,6 +75,14 @@ object IndexManager {
 
     @Volatile
     private var primaryRoot: String? = null
+
+    @Volatile
+    private var appContext: Context? = null
+
+    private val _diagnostics = MutableStateFlow<List<String>>(emptyList())
+
+    /** Recent index lifecycle lines (newest last), persisted across launches. */
+    val diagnostics: StateFlow<List<String>> = _diagnostics
 
     // Test seams (same pattern as RustOps.events): JVM tests substitute a
     // fake opener/event source and drive the state machine without JNI.
@@ -74,6 +99,8 @@ object IndexManager {
 
     /** Start background indexing for the primary root. Idempotent. */
     fun start(context: Context) {
+        appContext = context.applicationContext
+        loadPersistedDiagnostics()
         val root = primaryRootPath()
         primaryRoot = root
         ensure(context, root)
@@ -81,22 +108,30 @@ object IndexManager {
 
     /**
      * Return the live index session id for [root], opening (and starting
-     * to collect) its background index session on first use. Returns 0
-     * only when the Rust engine is unavailable.
+     * to collect) its background index session on first use. Concurrent
+     * callers wait for the opener instead of receiving a transient 0.
+     * Returns 0 only when the Rust engine is unavailable.
      */
-    fun ensure(context: Context, root: String): Long =
-        ensureSession(root, indexFileProvider(context, root))
+    fun ensure(context: Context, root: String): Long {
+        appContext = context.applicationContext
+        return ensureSession(root, indexFileProvider(context, root))
+    }
 
     /** Context-free core of [ensure]; the seam JVM tests drive. */
     internal fun ensureSession(root: String, file: String): Long {
-        val idx = synchronized(lock) {
+        val (idx, isOpener) = synchronized(lock) {
             val existing = byRoot[root]
             if (existing != null && existing.opened) {
-                return existing.sessionId
+                existing to false
+            } else {
+                val created = existing ?: RootIndex().also { byRoot[root] = it }
+                created.opened = true
+                created to true
             }
-            val created = existing ?: RootIndex().also { byRoot[root] = it }
-            created.opened = true
-            created
+        }
+        if (!isOpener) {
+            runCatching { idx.latch.await(10, TimeUnit.SECONDS) }
+            return idx.sessionIdFlow.value
         }
         val sid = try {
             opener(root, file)
@@ -104,29 +139,84 @@ object IndexManager {
             0L
         }
         idx.sessionId = sid
+        idx.sessionIdFlow.value = sid
         if (sid == 0L) {
             idx.state.value = IndexState.Failed("Rust engine unavailable")
+            record("unavailable root=$root")
+            idx.latch.countDown()
             return 0L
         }
+        record("opened root=$root sid=$sid")
+        idx.latch.countDown()
+        collectIndex(idx, root, file, sid)
+        return sid
+    }
+
+    /**
+     * Collect one index session's events into [RootIndex.state]; if the
+     * stream ends without reaching Ready, reopen the session exactly
+     * once instead of leaving the UI stuck on an endless spinner.
+     */
+    private fun collectIndex(idx: RootIndex, root: String, file: String, firstSid: Long) {
         scope.launch {
-            try {
-                eventSource(sid).collect { ev ->
-                    reduceInto(idx.state, ev)
+            var sid = firstSid
+            var attempt = 0
+            while (true) {
+                attempt++
+                var terminalReady = false
+                try {
+                    eventSource(sid).collect { ev ->
+                        if (ev is RustOps.OpEvent.Done) terminalReady = true
+                        reduceInto(idx.state, ev)
+                        when (ev) {
+                            is RustOps.OpEvent.Done ->
+                                record("ready root=$root files=${ev.files} sid=$sid")
+                            is RustOps.OpEvent.Error ->
+                                record("error root=$root sid=$sid msg=${ev.message}")
+                            else -> Unit
+                        }
+                    }
+                } catch (_: Exception) {
+                    // Treated like a stream that ended early: retry/fail below.
                 }
-            } catch (_: Exception) {
-                val cur = idx.state.value
-                if (cur !is IndexState.Ready) {
-                    idx.state.value = IndexState.Failed("index stream ended")
+                if (terminalReady) return@launch
+                if (attempt >= 2) {
+                    if (idx.state.value !is IndexState.Ready) {
+                        idx.state.value = IndexState.Failed("index stream ended")
+                        record("failed root=$root sid=$sid stream-ended")
+                    }
+                    return@launch
                 }
+                record("reopening root=$root after stream end sid=$sid attempt=$attempt")
+                runCatching { RustOps.close(sid) }
+                val nextSid = try {
+                    opener(root, file)
+                } catch (_: Exception) {
+                    0L
+                }
+                if (nextSid == 0L) {
+                    idx.state.value = IndexState.Failed("Rust engine unavailable")
+                    record("failed root=$root unavailable")
+                    return@launch
+                }
+                sid = nextSid
+                idx.sessionId = nextSid
+                idx.sessionIdFlow.value = nextSid
             }
         }
-        return sid
     }
 
     /** Live index session id for [root], or 0 when not opened yet. */
     fun sessionId(root: String): Long = synchronized(lock) { byRoot[root]?.sessionId ?: 0L }
 
     fun sessionId(): Long = sessionId(primaryRootPath())
+
+    /** Observable session id for [root]; emits 0 until the opener returns. */
+    fun sessionFlow(root: String): StateFlow<Long> = synchronized(lock) {
+        (byRoot[root] ?: RootIndex().also { byRoot[root] = it }).sessionIdFlow
+    }
+
+    fun sessionFlow(): StateFlow<Long> = sessionFlow(primaryRootPath())
 
     /** Observable indexing state for [root] (Starting until first ensure). */
     fun stateFlow(root: String): StateFlow<IndexState> = synchronized(lock) {
@@ -154,6 +244,29 @@ object IndexManager {
             is RustOps.OpEvent.Done -> IndexState.Ready(ev.files, ev.bytes)
             is RustOps.OpEvent.Error -> IndexState.Failed(ev.message)
             else -> flow.value
+        }
+    }
+
+    private fun record(message: String) {
+        val stamp = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
+        val line = "$stamp $message"
+        val updated = (_diagnostics.value + line).takeLast(20)
+        _diagnostics.value = updated
+        runCatching { Log.d("IndexManager", message) }
+        runCatching {
+            appContext?.getSharedPreferences("dex_index", Context.MODE_PRIVATE)
+                ?.edit()?.putString("diagnostics", updated.joinToString("\n"))?.apply()
+        }
+    }
+
+    private fun loadPersistedDiagnostics() {
+        if (_diagnostics.value.isNotEmpty()) return
+        runCatching {
+            val stored = appContext?.getSharedPreferences("dex_index", Context.MODE_PRIVATE)
+                ?.getString("diagnostics", null)
+            if (!stored.isNullOrBlank()) {
+                _diagnostics.value = stored.lines().filter { it.isNotBlank() }.takeLast(20)
+            }
         }
     }
 }

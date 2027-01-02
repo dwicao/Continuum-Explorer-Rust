@@ -635,16 +635,29 @@ fn run_index(session: &Session, session_arc: &Arc<Session>, root: &str, file: &s
                     }
                 }
             } else if p.is_dir() {
+                // Batched slot writes (wave 8): entries accumulate locally
+                // and flush into the session slot every 1024, keeping the
+                // partial index searchable during the first scan without a
+                // mutex lock + clone per entry on whole-storage walks.
                 let walk_session = session_arc.clone();
+                let mut pending: Vec<ScanEntry> = Vec::with_capacity(1024);
                 let ok = walk_into(&[root.to_string()], session, true, |e| {
-                    if let Ok(mut slot) = walk_session.entries.lock() {
-                        slot.push(e.clone());
+                    pending.push(e.clone());
+                    if pending.len() >= 1024 {
+                        if let Ok(mut slot) = walk_session.entries.lock() {
+                            slot.append(&mut pending);
+                        }
                     }
                     true
                 });
                 if !ok {
                     session.fail("cancelled".into());
                     return;
+                }
+                if !pending.is_empty() {
+                    if let Ok(mut slot) = session_arc.entries.lock() {
+                        slot.append(&mut pending);
+                    }
                 }
             }
             let snapshot: Vec<ScanEntry> = session
@@ -2077,6 +2090,8 @@ mod tests {
         );
 
         let _ = drain_until_finished(index, 20);
+        let (total, _) = op_entries(index, 0, 1);
+        assert_eq!(total, 20_002, "batched flush lost or duplicated entries");
         assert!(close_op(index));
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&filedir);

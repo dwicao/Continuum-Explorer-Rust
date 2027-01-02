@@ -601,11 +601,18 @@ class FileExplorerState(
             }
             try {
                 val hits = mutableListOf<UniversalFile>()
+                var lastPublishMs = 0L
                 RustOps.events(sid).collect { ev ->
                     when (ev) {
                         is RustOps.OpEvent.Hit -> {
                             hits.add(hitToUniversalFile(ev))
-                            if (generation == liveSearchGeneration) publish(hits, loading = false)
+                            if (generation == liveSearchGeneration) {
+                                val now = System.currentTimeMillis()
+                                if (hits.size % 64 == 0 || now - lastPublishMs >= 80) {
+                                    lastPublishMs = now
+                                    publish(hits, loading = false)
+                                }
+                            }
                         }
                         is RustOps.OpEvent.Done, is RustOps.OpEvent.Error -> {
                             if (generation == liveSearchGeneration) publish(hits, loading = false)

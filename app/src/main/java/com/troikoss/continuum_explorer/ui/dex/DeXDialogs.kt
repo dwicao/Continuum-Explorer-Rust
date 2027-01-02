@@ -416,9 +416,11 @@ fun InstantSearchDialog(appState: FileExplorerState, onDismiss: () -> Unit) {
     var query by remember { mutableStateOf("") }
     var hits by remember { mutableStateOf<List<RustOps.OpEvent.Hit>>(emptyList()) }
     var searching by remember { mutableStateOf(false) }
-    var scanId by remember { mutableStateOf(0L) }
     var selectedIndex by remember { mutableStateOf(0) }
-    val root = remember { currentRootPath(appState) }
+    // Everything-style global index: always the storage root, never the
+    // current folder (wave 8 — per-folder sessions caused duplicate
+    // concurrent walks and endless indexing).
+    val root = remember { appState.storageRoot.absolutePath }
     val listState = rememberLazyListState()
     val focusRequester = remember { FocusRequester() }
 
@@ -426,10 +428,12 @@ fun InstantSearchDialog(appState: FileExplorerState, onDismiss: () -> Unit) {
     // alive for the app lifetime); ensure() opens one only for roots not
     // yet indexed. Never close it here — that would kill the watcher.
     val indexState by IndexManager.stateFlow(root).collectAsState()
+    val scanId by IndexManager.sessionFlow(root).collectAsState()
+    val indexDiag by IndexManager.diagnostics.collectAsState()
     val indexing = indexState is IndexManager.IndexState.Scanning ||
         indexState is IndexManager.IndexState.Starting
     LaunchedEffect(root) {
-        scanId = withContext(Dispatchers.IO) { IndexManager.ensure(context, root) }
+        withContext(Dispatchers.IO) { IndexManager.ensure(context, root) }
     }
     LaunchedEffect(Unit) { focusRequester.requestFocus() }
 
@@ -490,6 +494,15 @@ fun InstantSearchDialog(appState: FileExplorerState, onDismiss: () -> Unit) {
         text = {
             Column(modifier = Modifier.widthIn(min = 420.dp, max = 640.dp)) {
                 Text(root, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                indexDiag.lastOrNull()?.let { line ->
+                    Text(
+                        line,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
                 Spacer(Modifier.height(8.dp))
                 OutlinedTextField(
                     value = query,

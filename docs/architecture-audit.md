@@ -107,6 +107,13 @@ CI on the release `.so`).
    index in plain local folders (legacy AND/OR/NOT/`kind:` syntax translated
    to Everything syntax, subfolders toggle becomes the `path:` scope), with
    the `SearchManager` walk as fallback for archives/SAF/network/virtual.
+   Wave 8 (on-device "indexing forever, no results" reports): first-scan slot
+   writes are batched (flush every 1024 entries), the dialog always indexes
+   the storage root via `IndexManager.sessionFlow` (no per-folder duplicate
+   walks, no one-shot sessionId=0 race — `ensureSession` waiters block on a
+   latch), a stream ending without Ready reopens once, and lifecycle
+   diagnostics persist in prefs (`dex_index`, surfaced in the dialog header
+   and logcat `IndexManager`).
    scan. **Content search** — line grep with snippets (`ContentSearchDialog`).
 2. **Disk analyzer** — scan + slice-treemap canvas with drill-down and
    delete-from-graph (`DiskAnalyzerDialog`).

@@ -1,6 +1,7 @@
 package com.troikoss.continuum_explorer.managers
 
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
@@ -90,4 +91,61 @@ class IndexManagerTest {
         val state = IndexManager.stateFlow(root).value
         assertTrue(state is IndexManager.IndexState.Failed)
     }
+    @Test
+    fun concurrentEnsureWaitsForOpenerInsteadOfZero() {
+        val opens = AtomicInteger(0)
+        IndexManager.opener = { _, _ ->
+            opens.incrementAndGet()
+            Thread.sleep(300)
+            55L
+        }
+        IndexManager.eventSource = { flowOf(RustOps.OpEvent.Done(files = 1, bytes = 1)) }
+        val root = "/root-test-race"
+        val results = java.util.concurrent.CopyOnWriteArrayList<Long>()
+        val threads = (1..2).map {
+            Thread { results.add(IndexManager.ensureSession(root, "/tmp/fake.bin")) }
+        }
+        threads.forEach { it.start() }
+        threads.forEach { it.join(10_000) }
+        assertEquals(1, opens.get())
+        assertEquals(listOf(55L, 55L), results.sorted())
+        assertEquals(55L, IndexManager.sessionFlow(root).value)
+    }
+
+    @Test
+    fun streamEndingWithoutReadyReopensOnce() = runBlocking {
+        val opens = AtomicInteger(0)
+        IndexManager.opener = { _, _ -> 100L + opens.incrementAndGet() }
+        IndexManager.eventSource = { sid ->
+            if (sid == 101L) {
+                emptyFlow()
+            } else {
+                flowOf(RustOps.OpEvent.Done(files = 3, bytes = 30))
+            }
+        }
+        val root = "/root-test-reopen"
+        val sid = IndexManager.ensureSession(root, "/tmp/fake.bin")
+        assertEquals(101L, sid)
+        val ready = withTimeout(5_000) {
+            IndexManager.stateFlow(root).first { it is IndexManager.IndexState.Ready }
+        }
+        assertEquals(IndexManager.IndexState.Ready(3, 30), ready)
+        assertEquals(2, opens.get())
+        assertEquals(102L, IndexManager.sessionFlow(root).value)
+    }
+
+    @Test
+    fun alwaysEmptyStreamFailsAfterSingleReopen() = runBlocking {
+        val opens = AtomicInteger(0)
+        IndexManager.opener = { _, _ -> 200L + opens.incrementAndGet() }
+        IndexManager.eventSource = { emptyFlow() }
+        val root = "/root-test-dry"
+        IndexManager.ensureSession(root, "/tmp/fake.bin")
+        val failed = withTimeout(5_000) {
+            IndexManager.stateFlow(root).first { it is IndexManager.IndexState.Failed }
+        }
+        assertTrue(failed is IndexManager.IndexState.Failed)
+        assertEquals(2, opens.get())
+    }
+
 }

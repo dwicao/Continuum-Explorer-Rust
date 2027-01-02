@@ -305,7 +305,7 @@ fun TopBar(
                                     .onFocusChanged { 
                                         if (it.isFocused) {
                                             searchBarFocusedOnce = true
-                                        } else if (appState.isSearchUIActive && searchBarFocusedOnce) {
+                                        } else if (appState.isSearchUIActive && searchBarFocusedOnce && searchQuery.text.isEmpty()) {
                                             coroutineScope.launch {
                                                 delay(150)
                                                 if (appState.isSearchUIActive && !searchOptionsMenuExpanded) {
@@ -1520,14 +1520,14 @@ fun NavigationControls(
 /**
  * Background-index status pill (wave 7): spinner + scanned count while
  * the first Rust index scan runs, check + indexed-file count when ready,
- * hidden when the engine is unavailable. Tapping opens Instant Search.
+ * warning icon when the engine failed. Tapping opens Instant Search.
  */
 @Composable
 private fun IndexStatusChip(onOpenInstantSearch: () -> Unit) {
     val state by IndexManager.stateFlow().collectAsState()
     val scanning = state as? IndexManager.IndexState.Scanning
     val ready = state as? IndexManager.IndexState.Ready
-    if (state is IndexManager.IndexState.Failed) return
+    val failed = state is IndexManager.IndexState.Failed
     Row(
         modifier = Modifier
             .padding(horizontal = 4.dp)
@@ -1537,29 +1537,47 @@ private fun IndexStatusChip(onOpenInstantSearch: () -> Unit) {
             .padding(horizontal = 8.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (scanning != null || state is IndexManager.IndexState.Starting) {
-            CircularProgressIndicator(Modifier.size(12.dp), strokeWidth = 2.dp)
-            Spacer(Modifier.width(4.dp))
-            Text(
-                if (scanning != null && scanning.scannedFiles > 0) "${scanning.scannedFiles}" else "Index",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSecondaryContainer,
-                maxLines = 1,
-            )
-        } else if (ready != null) {
-            Icon(
-                Icons.Default.Check,
-                contentDescription = null,
-                modifier = Modifier.size(12.dp),
-                tint = MaterialTheme.colorScheme.onSecondaryContainer,
-            )
-            Spacer(Modifier.width(4.dp))
-            Text(
-                "${ready.files}",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSecondaryContainer,
-                maxLines = 1,
-            )
+        when {
+            failed -> {
+                Icon(
+                    Icons.Default.Warning,
+                    contentDescription = null,
+                    modifier = Modifier.size(12.dp),
+                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                )
+                Spacer(Modifier.width(4.dp))
+                Text(
+                    "Index",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    maxLines = 1,
+                )
+            }
+            scanning != null || state is IndexManager.IndexState.Starting -> {
+                CircularProgressIndicator(Modifier.size(12.dp), strokeWidth = 2.dp)
+                Spacer(Modifier.width(4.dp))
+                Text(
+                    if (scanning != null && scanning.scannedFiles > 0) "${scanning.scannedFiles}" else "Index",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    maxLines = 1,
+                )
+            }
+            ready != null -> {
+                Icon(
+                    Icons.Default.Check,
+                    contentDescription = null,
+                    modifier = Modifier.size(12.dp),
+                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                )
+                Spacer(Modifier.width(4.dp))
+                Text(
+                    "${ready.files}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    maxLines = 1,
+                )
+            }
         }
     }
 }
