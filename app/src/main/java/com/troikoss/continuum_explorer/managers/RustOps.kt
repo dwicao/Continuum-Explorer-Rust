@@ -113,20 +113,32 @@ object RustOps {
             return@callbackFlow
         }
         var terminal = false
+        var pollDelayMs = 5L
         try {
             while (!terminal) {
                 val raw = poller(sessionId, 256)
+                var gotEvents = false
                 try {
                     val arr = JSONArray(raw)
+                    gotEvents = arr.length() > 0
                     for (i in 0 until arr.length()) {
                         val ev = parseEvent(arr.getJSONObject(i))
+                        // Use suspending send() instead of trySend() so batches > 64
+                        // never silently drop hits or terminal Done/Error events.
+                        send(ev)
                         if (ev is OpEvent.Done || ev is OpEvent.Error) terminal = true
-                        trySend(ev)
                     }
                 } catch (_: Exception) {
                     // keep polling; a malformed batch must not kill the stream
                 }
-                if (!terminal) delay(70)
+                if (!terminal) {
+                    if (gotEvents) {
+                        pollDelayMs = 5L
+                    } else {
+                        delay(pollDelayMs)
+                        pollDelayMs = (pollDelayMs * 2).coerceAtMost(70L)
+                    }
+                }
             }
         } catch (ce: kotlinx.coroutines.CancellationException) {
             // Early collection cancel: stop the Rust op (session itself
@@ -189,7 +201,17 @@ object RustOps {
                 .put("file", file)
         )
 
-    fun search(scanSession: Long, query: String, mode: String = "fuzzy", limit: Int = 500): Long =
+    fun search(
+        scanSession: Long,
+        query: String,
+        mode: String = "fuzzy",
+        limit: Int = 500,
+        scopePath: String? = null,
+        scopeRecursive: Boolean = true,
+        matchPath: Boolean = false,
+        showHidden: Boolean = true,
+        rootPath: String? = null,
+    ): Long =
         open(
             JSONObject()
                 .put("kind", "search")
@@ -197,6 +219,13 @@ object RustOps {
                 .put("query", query)
                 .put("mode", mode)
                 .put("limit", limit)
+                .put("scopeRecursive", scopeRecursive)
+                .put("matchPath", matchPath)
+                .put("showHidden", showHidden)
+                .apply {
+                    if (!scopePath.isNullOrBlank()) put("scopePath", scopePath)
+                    if (!rootPath.isNullOrBlank()) put("rootPath", rootPath)
+                }
         )
 
     fun contentSearch(roots: List<String>, needle: String, limit: Int = 500): Long =

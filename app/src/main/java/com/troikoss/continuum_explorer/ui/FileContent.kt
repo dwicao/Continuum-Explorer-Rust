@@ -423,7 +423,7 @@ fun FileContent(
             ) {
                 if (accessErr != null) {
                     AccessErrorView(message = accessErr)
-                } else if (appState.displayedLibraryItem == LibraryItem.Home) {
+                } else if (appState.displayedLibraryItem == LibraryItem.Home && !appState.isSearchMode) {
                     HomeView(appState = appState, onAddStorage = onAddStorage)
                 } else if (isEmptyState) {
                     val isTrash = appState.displayedLibraryItem == LibraryItem.RecycleBin || appState.currentPath?.absolutePath?.contains("/.Trash") == true

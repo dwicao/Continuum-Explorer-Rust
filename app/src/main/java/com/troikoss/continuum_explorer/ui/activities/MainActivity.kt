@@ -86,6 +86,9 @@ open class MainActivity : AppCompatActivity() {
     ) { permissions ->
         val readGranted = permissions[Manifest.permission.READ_EXTERNAL_STORAGE] ?: false
         val writeGranted = permissions[Manifest.permission.WRITE_EXTERNAL_STORAGE] ?: false
+        if (readGranted) {
+            com.troikoss.continuum_explorer.managers.IndexManager.ensureAfterPermission(applicationContext)
+        }
         if (!readGranted || !writeGranted) {
             // Handle permission denied
         }
@@ -248,6 +251,7 @@ open class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         resetInactivityTimer()
+        com.troikoss.continuum_explorer.managers.IndexManager.ensureAfterPermission(applicationContext)
         // Aggressive cleanup of remote files when returning to the app
         lifecycleScope.launch(Dispatchers.IO) {
             CleanupManager.clearNetworkCache(applicationContext)

@@ -47,6 +47,8 @@ object CleanupManager {
                     if (includeThumbnails) {
                         file.deleteRecursively()
                     }
+                } else if (file.name.startsWith("dex-index-")) {
+                    // Never wipe persistent search index files on startup/exit cleanup
                 } else {
                     file.deleteRecursively()
                 }

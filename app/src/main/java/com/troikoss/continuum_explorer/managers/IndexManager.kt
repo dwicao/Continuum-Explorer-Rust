@@ -1,11 +1,16 @@
 package com.troikoss.continuum_explorer.managers
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Environment
 import android.util.Log
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -17,6 +22,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * App-lifetime owner of the persistent Rust search index (wave 7).
@@ -64,8 +70,10 @@ object IndexManager {
         @Volatile
         var opened: Boolean = false
 
+        val generation = AtomicInteger(0)
         val sessionIdFlow = MutableStateFlow(0L)
-        val latch = CountDownLatch(1)
+        @Volatile
+        var latch = CountDownLatch(1)
         val state = MutableStateFlow<IndexState>(IndexState.Starting)
     }
 
@@ -78,6 +86,9 @@ object IndexManager {
 
     @Volatile
     private var appContext: Context? = null
+
+    @Volatile
+    private var retriedEmptyAfterPermission = false
 
     private val _diagnostics = MutableStateFlow<List<String>>(emptyList())
 
@@ -97,13 +108,103 @@ object IndexManager {
     fun primaryRootPath(): String =
         primaryRoot ?: Environment.getExternalStorageDirectory().absolutePath
 
-    /** Start background indexing for the primary root. Idempotent. */
+    /** True when the app currently holds broad storage read access. */
+    fun hasStoragePermission(context: Context): Boolean = try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Environment.isExternalStorageManager()
+        } else {
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.READ_EXTERNAL_STORAGE,
+            ) == PackageManager.PERMISSION_GRANTED
+        }
+    } catch (_: Exception) {
+        false
+    }
+
+    /** Start background indexing for the primary root on IO. Idempotent. */
     fun start(context: Context) {
         appContext = context.applicationContext
-        loadPersistedDiagnostics()
         val root = primaryRootPath()
         primaryRoot = root
-        ensure(context, root)
+        scope.launch {
+            loadPersistedDiagnostics()
+            if (!hasStoragePermission(appContext ?: context)) {
+                record("awaiting storage permission root=$root")
+                return@launch
+            }
+            ensure(appContext ?: context, root)
+        }
+    }
+
+    /**
+     * Called when returning from permission settings or permission grant:
+     * opens the primary index if it wasn't opened yet, and rescans once if
+     * an earlier run persisted an empty index before permission was granted.
+     */
+    fun ensureAfterPermission(context: Context) {
+        val ctx = context.applicationContext
+        appContext = ctx
+        if (!hasStoragePermission(ctx)) return
+        val root = primaryRootPath()
+        primaryRoot = root
+        scope.launch {
+            val state = stateFlow(root).value
+            val sid = sessionId(root)
+            when {
+                sid == 0L -> ensure(ctx, root)
+                state is IndexState.Ready && state.files == 0L && !retriedEmptyAfterPermission -> {
+                    retriedEmptyAfterPermission = true
+                    record("rescanning empty index after permission grant root=$root")
+                    rescan(ctx, root)
+                }
+                state is IndexState.Failed && RustBridge.available -> {
+                    record("retrying failed index after permission grant root=$root")
+                    rescan(ctx, root)
+                }
+            }
+        }
+    }
+
+    /** Close the current session, delete its persisted file, and scan fresh. */
+    fun rescan(context: Context, root: String = primaryRootPath()): Long {
+        val ctx = context.applicationContext
+        appContext = ctx
+        val file = indexFileProvider(ctx, root)
+        val (idx, oldSid, gen) = synchronized(lock) {
+            val existing = byRoot[root] ?: RootIndex().also { byRoot[root] = it }
+            val previous = existing.sessionId
+            existing.opened = true
+            existing.sessionId = 0L
+            existing.sessionIdFlow.value = 0L
+            existing.state.value = IndexState.Starting
+            existing.latch = CountDownLatch(1)
+            Triple(existing, previous, existing.generation.incrementAndGet())
+        }
+        if (oldSid != 0L) {
+            runCatching { RustOps.close(oldSid) }
+        }
+        runCatching {
+            File(file).delete()
+            File("$file.tmp").delete()
+        }
+        val sid = try {
+            opener(root, file)
+        } catch (_: Exception) {
+            0L
+        }
+        idx.sessionId = sid
+        idx.sessionIdFlow.value = sid
+        if (sid == 0L) {
+            idx.state.value = IndexState.Failed("Rust engine unavailable")
+            record("rescan unavailable root=$root")
+            idx.latch.countDown()
+            return 0L
+        }
+        record("rescanned root=$root sid=$sid")
+        idx.latch.countDown()
+        collectIndex(idx, root, file, sid, gen)
+        return sid
     }
 
     /**
@@ -119,14 +220,14 @@ object IndexManager {
 
     /** Context-free core of [ensure]; the seam JVM tests drive. */
     internal fun ensureSession(root: String, file: String): Long {
-        val (idx, isOpener) = synchronized(lock) {
+        val (idx, isOpener, gen) = synchronized(lock) {
             val existing = byRoot[root]
             if (existing != null && existing.opened) {
-                existing to false
+                Triple(existing, false, existing.generation.get())
             } else {
                 val created = existing ?: RootIndex().also { byRoot[root] = it }
                 created.opened = true
-                created to true
+                Triple(created, true, created.generation.incrementAndGet())
             }
         }
         if (!isOpener) {
@@ -148,7 +249,7 @@ object IndexManager {
         }
         record("opened root=$root sid=$sid")
         idx.latch.countDown()
-        collectIndex(idx, root, file, sid)
+        collectIndex(idx, root, file, sid, gen)
         return sid
     }
 
@@ -157,20 +258,30 @@ object IndexManager {
      * stream ends without reaching Ready, reopen the session exactly
      * once instead of leaving the UI stuck on an endless spinner.
      */
-    private fun collectIndex(idx: RootIndex, root: String, file: String, firstSid: Long) {
+    private fun collectIndex(idx: RootIndex, root: String, file: String, firstSid: Long, gen: Int) {
         scope.launch {
             var sid = firstSid
             var attempt = 0
-            while (true) {
+            while (idx.generation.get() == gen) {
                 attempt++
                 var terminalReady = false
                 try {
                     eventSource(sid).collect { ev ->
+                        if (idx.generation.get() != gen) return@collect
                         if (ev is RustOps.OpEvent.Done) terminalReady = true
                         reduceInto(idx.state, ev)
                         when (ev) {
-                            is RustOps.OpEvent.Done ->
+                            is RustOps.OpEvent.Done -> {
                                 record("ready root=$root files=${ev.files} sid=$sid")
+                                scope.launch {
+                                    delay(800)
+                                    if (idx.generation.get() == gen) {
+                                        RustOps.resultJson(sid)?.optString("watcher")?.takeIf { it.isNotBlank() }?.let { w ->
+                                            record("watcher root=$root status=$w sid=$sid")
+                                        }
+                                    }
+                                }
+                            }
                             is RustOps.OpEvent.Error ->
                                 record("error root=$root sid=$sid msg=${ev.message}")
                             else -> Unit
@@ -179,6 +290,7 @@ object IndexManager {
                 } catch (_: Exception) {
                     // Treated like a stream that ended early: retry/fail below.
                 }
+                if (idx.generation.get() != gen) return@launch
                 if (terminalReady) return@launch
                 if (attempt >= 2) {
                     if (idx.state.value !is IndexState.Ready) {
@@ -193,6 +305,10 @@ object IndexManager {
                     opener(root, file)
                 } catch (_: Exception) {
                     0L
+                }
+                if (idx.generation.get() != gen) {
+                    if (nextSid != 0L) runCatching { RustOps.close(nextSid) }
+                    return@launch
                 }
                 if (nextSid == 0L) {
                     idx.state.value = IndexState.Failed("Rust engine unavailable")
@@ -225,7 +341,9 @@ object IndexManager {
 
     fun stateFlow(): StateFlow<IndexState> = stateFlow(primaryRootPath())
 
-    /** cacheDir file holding the persisted index for [root]. */
+    /** Persistent storage file holding the search index for [root].
+     *  Stored in noBackupFilesDir (not cacheDir) so CleanupManager and OS
+     *  cache eviction never wipe the index across launches. */
     fun indexFileFor(context: Context, root: String): String =
         indexFileProvider(context, root)
 
@@ -234,7 +352,8 @@ object IndexManager {
             .digest(root.toByteArray(Charsets.UTF_8))
             .joinToString("") { "%02x".format(it) }
             .take(16)
-        return File(context.cacheDir, "dex-index-$digest.bin").absolutePath
+        val dir = context.noBackupFilesDir ?: context.filesDir
+        return File(dir, "dex-index-$digest.bin").absolutePath
     }
 
     /** Fold one Rust op event into the indexing state. */

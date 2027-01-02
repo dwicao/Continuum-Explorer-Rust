@@ -33,9 +33,11 @@ import com.troikoss.continuum_explorer.model.StorageProvider
 import com.troikoss.continuum_explorer.providers.LocalProvider
 import com.troikoss.continuum_explorer.managers.RustOps
 import com.troikoss.continuum_explorer.managers.IndexManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -96,6 +98,7 @@ class FileExplorerState(
     // Generation counter for live index searches (wave 7): results from a
     // superseded keystroke are dropped instead of overwriting newer ones.
     private var liveSearchGeneration = 0
+    private var searchObserverJob: Job? = null
 
     // A stable key that only updates once the files for a directory have actually loaded.
     var loadedPathKey by mutableStateOf("initial")
@@ -150,12 +153,18 @@ class FileExplorerState(
     var isSearchMode by mutableStateOf(false)
     var isSearchUIActive by mutableStateOf(false)
     var isAddressBarActive by mutableStateOf(false)
+    var searchQueryText by mutableStateOf("")
+    var searchMatchPath by mutableStateOf(false)
     var lastSearchQuery by mutableStateOf("")
     var lastSearchSubfolders by mutableStateOf(SettingsManager.searchSubfolders.value)
 
-    fun clearSearch() {
+    fun clearSearch(clearQuery: Boolean = true) {
+        liveSearchGeneration++
+        searchObserverJob?.cancel()
+        searchObserverJob = null
         isSearchMode = false
         lastSearchQuery = ""
+        if (clearQuery) searchQueryText = ""
         lastSearchSubfolders = SettingsManager.searchSubfolders.value
     }
 
@@ -542,19 +551,29 @@ class FileExplorerState(
 
 
     /**
-     * Live search entry point, called from TopBar on every keystroke
-     * (wave 7) — no Enter/submit step. Plain local folders search the
-     * persistent Rust index (Everything-style, results stream in);
-     * archives/SAF/network/virtual libraries keep the [performSearch]
-     * folder walk, now likewise triggered live. Blank query exits
+     * Live search entry point, called from TopBar on every keystroke —
+     * no Enter/submit step. Plain local folders and Home search the
+     * persistent Rust index (Everything-style, results stream in and
+     * auto-refresh while first scan runs); archives/SAF/network/virtual
+     * libraries keep the [performSearch] fallback. Blank query exits
      * search mode and reloads the folder.
      */
-    fun onSearchQueryChanged(query: String, subfolders: Boolean) {
+    fun onSearchQueryChanged(
+        query: String,
+        subfolders: Boolean,
+        matchPath: Boolean = searchMatchPath,
+    ) {
+        searchQueryText = query
+        searchMatchPath = matchPath
         if (query.isBlank()) {
             liveSearchGeneration++
+            searchObserverJob?.cancel()
+            searchObserverJob = null
             if (isSearchMode) {
                 loadingJob?.cancel()
-                clearSearch()
+                isSearchMode = false
+                lastSearchQuery = ""
+                isLoading = false
                 triggerLoad()
             }
             return
@@ -563,22 +582,115 @@ class FileExplorerState(
         lastSearchSubfolders = subfolders
         val root = indexRootForCurrentPath()
         if (root == null) {
+            searchObserverJob?.cancel()
+            searchObserverJob = null
             performSearch(query, subfolders)
             return
         }
-        val effective = buildLiveSearchQuery(query, subfolders, currentPath?.absolutePath)
+        val (scopePath, scopeRecursive) = resolveLiveSearchScope(
+            subfolders = subfolders,
+            folderPath = currentPath?.let { safeCanonicalPath(it) },
+            isHome = libraryItem == LibraryItem.Home && currentPath == null,
+        )
+        runLiveIndexSearch(
+            query = query,
+            subfolders = subfolders,
+            matchPath = matchPath,
+            root = root,
+            scopePath = scopePath,
+            scopeRecursive = scopeRecursive,
+            startObserver = true,
+        )
+    }
+
+    private fun runLiveIndexSearch(
+        query: String,
+        subfolders: Boolean,
+        matchPath: Boolean,
+        root: String,
+        scopePath: String?,
+        scopeRecursive: Boolean,
+        startObserver: Boolean,
+    ) {
+        val translated = toEverythingQuery(query)
         val showHidden = SettingsManager.showHiddenFiles.value
         val generation = ++liveSearchGeneration
         loadingJob?.cancel()
+        if (startObserver) {
+            searchObserverJob?.cancel()
+            searchObserverJob = scope.launch {
+                var lastRerunAt = 0L
+                var lastSid = IndexManager.sessionId(root)
+                var lastState: IndexManager.IndexState = IndexManager.stateFlow(root).value
+                combine(
+                    IndexManager.sessionFlow(root),
+                    IndexManager.stateFlow(root),
+                ) { sid, st -> sid to st }.collect { (sid, st) ->
+                    if (lastSearchQuery.isBlank() || (!isSearchMode && !isSearchUIActive)) return@collect
+                    val sidChanged = sid != 0L && sid != lastSid
+                    val becameReady = st is IndexManager.IndexState.Ready && lastState !is IndexManager.IndexState.Ready
+                    val scanProgressed = st is IndexManager.IndexState.Scanning &&
+                        (lastState !is IndexManager.IndexState.Scanning || st.scannedFiles > lastState.let { (it as? IndexManager.IndexState.Scanning)?.scannedFiles ?: 0L })
+                    val failedNow = st is IndexManager.IndexState.Failed && lastState !is IndexManager.IndexState.Failed
+                    lastSid = sid
+                    lastState = st
+                    if (failedNow) {
+                        performSearch(lastSearchQuery, lastSearchSubfolders)
+                        return@collect
+                    }
+                    val now = System.currentTimeMillis()
+                    if (sidChanged || becameReady || (scanProgressed && now - lastRerunAt >= 500L)) {
+                        lastRerunAt = now
+                        runLiveIndexSearch(
+                            query = lastSearchQuery,
+                            subfolders = lastSearchSubfolders,
+                            matchPath = searchMatchPath,
+                            root = root,
+                            scopePath = scopePath,
+                            scopeRecursive = scopeRecursive,
+                            startObserver = false,
+                        )
+                    }
+                }
+            }
+        }
         loadingJob = scope.launch {
+            if (translated.isBlank()) {
+                withContext(Dispatchers.Main) {
+                    if (generation == liveSearchGeneration) {
+                        isSearchMode = true
+                        files = emptyList()
+                        selectionManager.allFiles = emptyList()
+                        isLoading = false
+                        loadedPathKey = context.getString(R.string.msg_search_results)
+                    }
+                }
+                return@launch
+            }
+            withContext(Dispatchers.Main) {
+                if (generation != liveSearchGeneration) return@withContext
+                isSearchMode = true
+                if (files.isEmpty()) isLoading = true
+                loadedPathKey = context.getString(R.string.msg_search_results)
+            }
             val sessionId = withContext(Dispatchers.IO) { IndexManager.ensure(context, root) }
             if (generation != liveSearchGeneration) return@launch
-            if (sessionId == 0L) {
+            if (sessionId == 0L || IndexManager.stateFlow(root).value is IndexManager.IndexState.Failed) {
                 performSearch(query, subfolders)
                 return@launch
             }
             val sid = withContext(Dispatchers.IO) {
-                RustOps.search(sessionId, effective, "everything", 1000)
+                RustOps.search(
+                    scanSession = sessionId,
+                    query = translated,
+                    mode = "everything",
+                    limit = 1000,
+                    scopePath = scopePath,
+                    scopeRecursive = scopeRecursive,
+                    matchPath = matchPath,
+                    showHidden = showHidden,
+                    rootPath = root,
+                )
             }
             if (generation != liveSearchGeneration) {
                 if (sid != 0L) RustOps.close(sid)
@@ -589,7 +701,7 @@ class FileExplorerState(
                 return@launch
             }
             suspend fun publish(items: List<UniversalFile>, loading: Boolean) {
-                val snapshot = items.filter { showHidden || !it.name.startsWith(".") }
+                val snapshot = items.toList()
                 withContext(Dispatchers.Main) {
                     if (generation != liveSearchGeneration) return@withContext
                     isSearchMode = true
@@ -599,6 +711,7 @@ class FileExplorerState(
                     loadedPathKey = context.getString(R.string.msg_search_results)
                 }
             }
+            var finished = false
             try {
                 val hits = mutableListOf<UniversalFile>()
                 var lastPublishMs = 0L
@@ -608,37 +721,54 @@ class FileExplorerState(
                             hits.add(hitToUniversalFile(ev))
                             if (generation == liveSearchGeneration) {
                                 val now = System.currentTimeMillis()
-                                if (hits.size % 64 == 0 || now - lastPublishMs >= 80) {
+                                if (hits.size % 64 == 0 || now - lastPublishMs >= 40) {
                                     lastPublishMs = now
                                     publish(hits, loading = false)
                                 }
                             }
                         }
-                        is RustOps.OpEvent.Done, is RustOps.OpEvent.Error -> {
+                        is RustOps.OpEvent.Done -> {
+                            finished = true
                             if (generation == liveSearchGeneration) publish(hits, loading = false)
+                        }
+                        is RustOps.OpEvent.Error -> {
+                            finished = true
+                            if (generation == liveSearchGeneration) {
+                                if (hits.isEmpty()) performSearch(query, subfolders)
+                                else publish(hits, loading = false)
+                            }
                         }
                         else -> Unit
                     }
                 }
             } finally {
                 RustOps.close(sid)
+                if (!finished && generation == liveSearchGeneration) {
+                    withContext(Dispatchers.Main) { isLoading = false }
+                }
             }
         }
     }
 
-    /** Index root covering the current folder, or null in contexts the index cannot serve. */
+    private fun safeCanonicalPath(file: File): String =
+        try { file.canonicalPath } catch (_: Exception) { file.absolutePath }
+
+    /** Index root covering the current folder (including Home), or null elsewhere. */
     private fun indexRootForCurrentPath(): String? {
         if (currentArchiveFile != null || currentArchiveUri != null) return null
         if (currentSafUri != null || currentNetworkProvider != null) return null
+        if (libraryItem == LibraryItem.Home && currentPath == null) {
+            return IndexManager.primaryRootPath()
+        }
         if (libraryItem != LibraryItem.InternalStorage &&
             libraryItem != LibraryItem.None &&
             libraryItem != LibraryItem.Home
         ) return null
-        val path = currentPath?.absolutePath ?: return null
-        val primary = IndexManager.primaryRootPath()
-        if (path == primary || path.startsWith("$primary/")) return primary
-        val root = storageRoot.absolutePath
-        if (path == root || path.startsWith("$root/")) return root
+        val path = currentPath?.let { safeCanonicalPath(it) } ?: return null
+        val primary = safeCanonicalPath(File(IndexManager.primaryRootPath()))
+        if (path == primary || path.startsWith("$primary/")) return IndexManager.primaryRootPath()
+        val root = safeCanonicalPath(storageRoot)
+        if (path == root || path.startsWith("$root/")) return storageRoot.absolutePath
         return null
     }
 
@@ -653,6 +783,7 @@ class FileExplorerState(
 
         lastSearchQuery = query
         lastSearchSubfolders = searchSubfolders
+        val generation = ++liveSearchGeneration
 
         loadingJob?.cancel()
         loadingJob = scope.launch {
@@ -660,14 +791,15 @@ class FileExplorerState(
             val showHidden = SettingsManager.showHiddenFiles.value
 
             withContext(Dispatchers.Main) {
+                if (generation != liveSearchGeneration) return@withContext
                 isSearchMode = true
-                isLoading = true
+                if (files.isEmpty()) isLoading = true
                 // Keep previous results visible while re-searching (stale-while-revalidate).
                 val key = getCurrentStorageKey()
                 folderConfigs.resolveViewMode(key, libraryItem)
                 folderConfigs.resolveSortParams(key)
                 folderConfigs.resolveGridSize(key)
-                loadedPathKey = key ?: context.getString(R.string.msg_search_results)
+                loadedPathKey = context.getString(R.string.msg_search_results)
             }
             try {
                 // Parse if we need to load archives
@@ -697,14 +829,19 @@ class FileExplorerState(
                 }
 
                 withContext(Dispatchers.Main) {
+                    if (generation != liveSearchGeneration) return@withContext
                     files = sorted
                     selectionManager.allFiles = files
                     isLoading = false
                 }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (_: Exception) {
                 withContext(Dispatchers.Main) {
-                    isLoading = false
-                    Toast.makeText(context, context.getString(R.string.msg_search_failed), Toast.LENGTH_SHORT).show()
+                    if (generation == liveSearchGeneration) {
+                        isLoading = false
+                        Toast.makeText(context, context.getString(R.string.msg_search_failed), Toast.LENGTH_SHORT).show()
+                    }
                 }
             }
         }
@@ -1332,14 +1469,28 @@ internal fun toEverythingQuery(query: String): String {
 }
 
 /**
- * Effective index query for live TopBar search: translated legacy syntax,
- * scoped to the current folder with `path:` unless subfolders are on
- * (the default, which makes TopBar search global like Everything).
+ * Resolve the Rust `scopePath`/`scopeRecursive` pair for live TopBar search:
+ * when `subfolders` is true (the default) or on Home, return `(null, true)`
+ * for global Everything-style search; when false in a folder, scope directly
+ * to that folder (`scopeRecursive = false`) without mutating the query string.
+ */
+internal fun resolveLiveSearchScope(
+    subfolders: Boolean,
+    folderPath: String?,
+    isHome: Boolean = false,
+): Pair<String?, Boolean> {
+    if (subfolders || isHome || folderPath.isNullOrBlank()) return null to true
+    return folderPath to false
+}
+
+/**
+ * Effective index query for live TopBar search (translated legacy syntax).
+ * Folder scoping is passed separately via [resolveLiveSearchScope] to the Rust
+ * `scopePath`/`scopeRecursive` parameters so `OR` precedence and sibling folder
+ * prefixes stay exact.
  */
 internal fun buildLiveSearchQuery(query: String, subfolders: Boolean, folderPath: String?): String {
-    val translated = toEverythingQuery(query)
-    if (subfolders || folderPath.isNullOrBlank() || translated.isBlank()) return translated
-    return "$translated path:\"$folderPath\""
+    return toEverythingQuery(query)
 }
 
 /** Map a Rust index hit onto the item model the file list already renders. */

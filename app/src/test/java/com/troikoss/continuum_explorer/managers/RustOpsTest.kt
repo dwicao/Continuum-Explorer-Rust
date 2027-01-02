@@ -122,4 +122,27 @@ class RustOpsTest {
         assertEquals(3L, ev.line)
         assertEquals("hello", ev.snippet)
     }
+
+    @Test
+    fun eventsDoesNotDropLargeBatchesOverChannelBuffer() = runBlocking {
+        // Channel.BUFFERED defaults to 64; a 300-hit + Done batch must deliver
+        // every single event without dropping hits or the terminal Done.
+        val batch = buildString {
+            append('[')
+            for (i in 0 until 300) {
+                append("""{"type":"hit","path":"/f$i.txt","name":"f$i.txt","isDir":false,"size":1,"mtimeMs":1,"score":1.0},""")
+            }
+            append("""{"type":"done","files":300,"bytes":0}""")
+            append(']')
+        }
+        val flow = RustOps.events(
+            sessionId = 99L,
+            poller = { _, _ -> batch },
+            cancelOp = { false },
+        )
+        val events = withTimeout(5_000) { flow.toList() }
+        assertEquals(301, events.size)
+        assertEquals(300, events.count { it is RustOps.OpEvent.Hit })
+        assertTrue(events.last() is RustOps.OpEvent.Done)
+    }
 }

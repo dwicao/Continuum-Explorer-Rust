@@ -556,7 +556,8 @@
     <string name="dialog_search_options">Search Options</string>
 
     <!-- Search -->
-    <string name="search_subfolders">Search all subfolders</string>
+    <string name="search_subfolders">Search everywhere (all folders)</string>
+    <string name="search_match_path">Match full path</string>
     <string name="search_kind">kind: (File type)</string>
     <string name="search_and" translatable="false">AND</string>
     <string name="search_or" translatable="false">OR</string>
@@ -706,7 +707,8 @@
     <string name="dex_lan_share">Share over Wi-Fi</string>
     <string name="dex_download_hub">Download Hub</string>
     <string name="dex_autosorter">Auto-Sorter Rules</string>
-    <string name="dex_search_hint">Type to search by name (fuzzy)</string>
+    <string name="dex_search_hint">Type to search instantly (Everything syntax)</string>
+    <string name="dex_rescan">Rescan index</string>
     <string name="dex_indexing">Indexing folder in Rust...</string>
     <string name="dex_no_results">No results</string>
     <string name="dex_close">Close</string>

@@ -44,6 +44,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment.Companion.CenterVertically
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -112,25 +113,41 @@ fun TopBar(
     var optionsMenuExpanded by remember { mutableStateOf(false) }
     var currentOptionsScreen by remember { mutableStateOf("MAIN") }
 
-    // Search related state
-    var searchBarFocusedOnce by remember { mutableStateOf(false) }
-    var searchQuery by remember { mutableStateOf(TextFieldValue("")) }
+    // Search related state (keyed per tab/appState so switching tabs keeps
+    // each tab's query isolated and avoids leaking stale text across tabs).
+    var searchBarFocusedOnce by remember(appState) { mutableStateOf(false) }
+    var isSearchFieldFocused by remember(appState) { mutableStateOf(false) }
+    var searchQuery by remember(appState) {
+        mutableStateOf(TextFieldValue(appState.searchQueryText, TextRange(appState.searchQueryText.length)))
+    }
     var searchOptionsMenuExpanded by remember { mutableStateOf(false) }
     var searchSubfolders by remember { mutableStateOf(SettingsManager.searchSubfolders.value) }
+    val searchMatchPath = appState.searchMatchPath
 
-    // Live search on every keystroke (wave 7): no Enter/submit step.
-    // Debounced here; FileExplorerState.onSearchQueryChanged routes to
-    // the Rust index in plain local folders and to the folder-walk
-    // fallback elsewhere. Initial composition is skipped so a restored
-    // search-mode state with an empty field is not torn down instantly.
-    var liveSearchKey by remember { mutableStateOf(searchQuery.text to searchSubfolders) }
-    LaunchedEffect(searchQuery.text, searchSubfolders) {
-        val key = searchQuery.text to searchSubfolders
+    // Keep text field synced when appState clears or updates query externally
+    // (e.g. Back button, folder navigation, or close button).
+    LaunchedEffect(appState, appState.searchQueryText) {
+        if (searchQuery.text != appState.searchQueryText) {
+            searchQuery = TextFieldValue(
+                appState.searchQueryText,
+                TextRange(appState.searchQueryText.length),
+            )
+        }
+    }
+
+    // Everything-style live search on every keystroke (40 ms debounce).
+    // Initial composition is skipped so a restored search-mode state with an
+    // empty field is not torn down instantly.
+    var liveSearchKey by remember(appState) {
+        mutableStateOf(Triple(searchQuery.text, searchSubfolders, searchMatchPath))
+    }
+    LaunchedEffect(appState, searchQuery.text, searchSubfolders, searchMatchPath) {
+        val key = Triple(searchQuery.text, searchSubfolders, searchMatchPath)
         if (key == liveSearchKey) return@LaunchedEffect
         liveSearchKey = key
-        delay(150)
-        if ((searchQuery.text to searchSubfolders) == key) {
-            appState.onSearchQueryChanged(searchQuery.text, searchSubfolders)
+        delay(40)
+        if (Triple(searchQuery.text, searchSubfolders, searchMatchPath) == key) {
+            appState.onSearchQueryChanged(searchQuery.text, searchSubfolders, searchMatchPath)
         }
     }
     var searchKindMenuExpanded by remember { mutableStateOf(false) }
@@ -139,7 +156,8 @@ fun TopBar(
 
     val interactionSource = remember { MutableInteractionSource() }
     val focusManager = LocalFocusManager.current
-    val focusRequester = remember { FocusRequester() }
+    val addressFocusRequester = remember { FocusRequester() }
+    val searchFocusRequester = remember { FocusRequester() }
     val coroutineScope = rememberCoroutineScope()
     val navButtonBg = LocalExtendedColors.current.navButtonBackground
 
@@ -197,7 +215,10 @@ fun TopBar(
 
     LaunchedEffect(appState.isAddressBarActive) {
         if (appState.isAddressBarActive) {
-            focusRequester.requestFocus()
+            if (runCatching { addressFocusRequester.requestFocus() }.isFailure) {
+                withFrameNanos { }
+                runCatching { addressFocusRequester.requestFocus() }
+            }
             textPathValue = textPathValue.copy(
                 selection = TextRange(0, textPathValue.text.length)
             )
@@ -206,14 +227,18 @@ fun TopBar(
         }
     }
 
-    LaunchedEffect(appState.isSearchUIActive) {
+    LaunchedEffect(appState, appState.isSearchUIActive) {
         if (appState.isSearchUIActive) {
-            focusRequester.requestFocus()
+            if (runCatching { searchFocusRequester.requestFocus() }.isFailure) {
+                withFrameNanos { }
+                runCatching { searchFocusRequester.requestFocus() }
+            }
             searchQuery = searchQuery.copy(
                 selection = TextRange(0, searchQuery.text.length)
             )
         } else {
             searchBarFocusedOnce = false
+            isSearchFieldFocused = false
         }
     }
 
@@ -298,17 +323,26 @@ fun TopBar(
                         ) {
                             BasicTextField(
                                 value = searchQuery,
-                                onValueChange = { searchQuery = it },
+                                onValueChange = {
+                                    searchQuery = it
+                                    appState.searchQueryText = it.text
+                                },
                                 modifier = Modifier
                                     .weight(1f)
-                                    .focusRequester(focusRequester)
-                                    .onFocusChanged { 
+                                    .focusRequester(searchFocusRequester)
+                                    .onFocusChanged {
+                                        isSearchFieldFocused = it.isFocused
                                         if (it.isFocused) {
                                             searchBarFocusedOnce = true
                                         } else if (appState.isSearchUIActive && searchBarFocusedOnce && searchQuery.text.isEmpty()) {
                                             coroutineScope.launch {
                                                 delay(150)
-                                                if (appState.isSearchUIActive && !searchOptionsMenuExpanded) {
+                                                if (appState.isSearchUIActive &&
+                                                    !isSearchFieldFocused &&
+                                                    !searchOptionsMenuExpanded &&
+                                                    !searchKindMenuExpanded &&
+                                                    searchQuery.text.isEmpty()
+                                                ) {
                                                     appState.isSearchUIActive = false
                                                 }
                                             }
@@ -334,7 +368,7 @@ fun TopBar(
                                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                                 keyboardActions = KeyboardActions(
                                     onSearch = {
-                                        appState.onSearchQueryChanged(searchQuery.text, searchSubfolders)
+                                        appState.onSearchQueryChanged(searchQuery.text, searchSubfolders, searchMatchPath)
                                     }
                                 ),
                                 decorationBox = { innerTextField ->
@@ -383,10 +417,12 @@ fun TopBar(
                                             DropdownMenuItem(
                                                 text = { Text("kind:$kind") },
                                                 onClick = {
-                                                    searchQuery = TextFieldValue(searchQuery.text + "kind:$kind ")
+                                                    val next = searchQuery.text + "kind:$kind "
+                                                    searchQuery = TextFieldValue(next, TextRange(next.length))
+                                                    appState.searchQueryText = next
                                                     searchOptionsMenuExpanded = false
                                                     searchKindMenuExpanded = false
-                                                    focusRequester.requestFocus()
+                                                    runCatching { searchFocusRequester.requestFocus() }
                                                 }
                                             )
                                         }
@@ -402,6 +438,15 @@ fun TopBar(
                                                 SettingsManager.setSearchSubfolders(context, newVal)
                                             }
                                         )
+                                        DropdownMenuItem(
+                                            text = { Text(stringResource(R.string.search_match_path)) },
+                                            trailingIcon = {
+                                                Checkbox(checked = searchMatchPath, onCheckedChange = null)
+                                            },
+                                            onClick = {
+                                                appState.searchMatchPath = !searchMatchPath
+                                            }
+                                        )
                                         HorizontalDivider()
                                         DropdownMenuItem(
                                             text = { Text(stringResource(R.string.search_kind)) },
@@ -411,33 +456,41 @@ fun TopBar(
                                         DropdownMenuItem(
                                             text = { Text(stringResource(R.string.search_and)) },
                                             onClick = {
-                                                searchQuery = TextFieldValue(searchQuery.text + " AND ")
+                                                val next = searchQuery.text + " AND "
+                                                searchQuery = TextFieldValue(next, TextRange(next.length))
+                                                appState.searchQueryText = next
                                                 searchOptionsMenuExpanded = false
-                                                focusRequester.requestFocus()
+                                                runCatching { searchFocusRequester.requestFocus() }
                                             }
                                         )
                                         DropdownMenuItem(
                                             text = { Text(stringResource(R.string.search_or)) },
                                             onClick = {
-                                                searchQuery = TextFieldValue(searchQuery.text + " OR ")
+                                                val next = searchQuery.text + " OR "
+                                                searchQuery = TextFieldValue(next, TextRange(next.length))
+                                                appState.searchQueryText = next
                                                 searchOptionsMenuExpanded = false
-                                                focusRequester.requestFocus()
+                                                runCatching { searchFocusRequester.requestFocus() }
                                             }
                                         )
                                         DropdownMenuItem(
                                             text = { Text(stringResource(R.string.search_not)) },
                                             onClick = {
-                                                searchQuery = TextFieldValue(searchQuery.text + " NOT ")
+                                                val next = searchQuery.text + " NOT "
+                                                searchQuery = TextFieldValue(next, TextRange(next.length))
+                                                appState.searchQueryText = next
                                                 searchOptionsMenuExpanded = false
-                                                focusRequester.requestFocus()
+                                                runCatching { searchFocusRequester.requestFocus() }
                                             }
                                         )
                                         DropdownMenuItem(
                                             text = { Text(stringResource(R.string.search_ext)) },
                                             onClick = {
-                                                searchQuery = TextFieldValue(searchQuery.text + "*.zip ")
+                                                val next = searchQuery.text + "*.zip "
+                                                searchQuery = TextFieldValue(next, TextRange(next.length))
+                                                appState.searchQueryText = next
                                                 searchOptionsMenuExpanded = false
-                                                focusRequester.requestFocus()
+                                                runCatching { searchFocusRequester.requestFocus() }
                                             }
                                         )
                                     }
@@ -446,6 +499,8 @@ fun TopBar(
 
                             IconButton(onClick = {
                                 appState.isSearchUIActive = false
+                                searchQuery = TextFieldValue("")
+                                appState.searchQueryText = ""
                                 focusManager.clearFocus()
                                 if (appState.isSearchMode) {
                                     appState.refresh() // Reset to normal view if search was closed
@@ -820,7 +875,7 @@ fun TopBar(
                                 onValueChange = { textPathValue = it },
                                 modifier = Modifier
                                     .weight(1f)
-                                    .focusRequester(focusRequester)
+                                    .focusRequester(addressFocusRequester)
                                     .onFocusChanged { 
                                         if (it.isFocused) addressBarFocusedOnce = true
                                         if (appState.isAddressBarActive && addressBarFocusedOnce && !it.isFocused) appState.isAddressBarActive = false
@@ -883,7 +938,7 @@ fun TopBar(
             IndexStatusChip(onOpenInstantSearch = onOpenInstantSearch)
 
             if (!hideSearchButton) {
-                SearchButton(appState = appState, searchQuery = searchQuery, searchSubfolders = searchSubfolders)
+                SearchButton(appState = appState)
             }
 
 
@@ -1316,12 +1371,14 @@ fun TopBar(
 @Composable
 fun SearchButton(
     appState: FileExplorerState,
-    searchQuery: TextFieldValue,
-    searchSubfolders: Boolean
 ) {
     IconButton(onClick = {
         if (appState.isSearchUIActive) {
-            appState.onSearchQueryChanged(searchQuery.text, searchSubfolders)
+            appState.onSearchQueryChanged(
+                appState.searchQueryText,
+                SettingsManager.searchSubfolders.value,
+                appState.searchMatchPath,
+            )
         } else {
             appState.isSearchUIActive = true
             appState.isAddressBarActive = false

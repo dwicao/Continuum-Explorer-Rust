@@ -74,6 +74,119 @@ pub struct ScanEntry {
     pub mtime_ms: i64,
 }
 
+struct IndexedEntry {
+    entry: ScanEntry,
+    name_lower: String,
+    path_lower: String,
+    ext_lower: String,
+    parent_lower: String,
+}
+
+impl Clone for IndexedEntry {
+    fn clone(&self) -> Self {
+        Self {
+            entry: self.entry.clone(),
+            name_lower: self.name_lower.clone(),
+            path_lower: self.path_lower.clone(),
+            ext_lower: self.ext_lower.clone(),
+            parent_lower: self.parent_lower.clone(),
+        }
+    }
+}
+
+impl IndexedEntry {
+    fn new(entry: ScanEntry) -> Self {
+        let name_lower = entry.name.to_lowercase();
+        let path_lower = entry.path.to_lowercase();
+        let ext_lower = if entry.is_dir {
+            String::new()
+        } else {
+            name_lower
+                .rsplit_once('.')
+                .map(|(_, e)| e.to_string())
+                .unwrap_or_default()
+        };
+        let parent_lower = Path::new(&entry.path)
+            .parent()
+            .map(|p| normalize_root(&p.to_string_lossy()).to_lowercase())
+            .unwrap_or_default();
+        Self {
+            entry,
+            name_lower,
+            path_lower,
+            ext_lower,
+            parent_lower,
+        }
+    }
+}
+
+struct IndexState {
+    entries: Arc<Vec<IndexedEntry>>,
+    path_to_idx: HashMap<String, usize>,
+}
+
+impl IndexState {
+    fn empty() -> Self {
+        Self {
+            entries: Arc::new(Vec::new()),
+            path_to_idx: HashMap::new(),
+        }
+    }
+
+    fn from_scan_entries(raw: Vec<ScanEntry>) -> Self {
+        let mut path_to_idx = HashMap::with_capacity(raw.len());
+        let mut items = Vec::with_capacity(raw.len());
+        for (i, e) in raw.into_iter().enumerate() {
+            path_to_idx.insert(e.path.clone(), i);
+            items.push(IndexedEntry::new(e));
+        }
+        Self {
+            entries: Arc::new(items),
+            path_to_idx,
+        }
+    }
+
+    fn rebuild_map(&mut self) {
+        self.path_to_idx.clear();
+        self.path_to_idx.reserve(self.entries.len());
+        for (i, item) in self.entries.iter().enumerate() {
+            self.path_to_idx.insert(item.entry.path.clone(), i);
+        }
+    }
+
+    fn upsert(&mut self, item: IndexedEntry) {
+        if let Some(&idx) = self.path_to_idx.get(&item.entry.path) {
+            if let Some(slot) = Arc::make_mut(&mut self.entries).get_mut(idx) {
+                *slot = item;
+                return;
+            }
+        }
+        let path = item.entry.path.clone();
+        let vec = Arc::make_mut(&mut self.entries);
+        let idx = vec.len();
+        vec.push(item);
+        self.path_to_idx.insert(path, idx);
+    }
+
+    fn remove_subtree(&mut self, path: &str) -> bool {
+        let prefix = format!("{path}/");
+        let has_hit = self.path_to_idx.contains_key(path)
+            || self.entries.iter().any(|x| x.entry.path.starts_with(&prefix));
+        if !has_hit {
+            return false;
+        }
+        let before = self.entries.len();
+        Arc::make_mut(&mut self.entries)
+            .retain(|x| x.entry.path != path && !x.entry.path.starts_with(&prefix));
+        if self.entries.len() != before {
+            self.rebuild_map();
+            true
+        } else {
+            false
+        }
+    }
+}
+
 struct Session {
     paused: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
@@ -81,6 +194,7 @@ struct Session {
     stop: Arc<AtomicBool>,
     events: Arc<Mutex<VecDeque<OpEvent>>>,
     entries: Arc<Mutex<Vec<ScanEntry>>>,
+    index: Arc<Mutex<Option<IndexState>>>,
     result: Arc<Mutex<Option<Value>>>,
 }
 
@@ -93,6 +207,7 @@ impl Session {
             stop: Arc::new(AtomicBool::new(false)),
             events: Arc::new(Mutex::new(VecDeque::new())),
             entries: Arc::new(Mutex::new(Vec::new())),
+            index: Arc::new(Mutex::new(None)),
             result: Arc::new(Mutex::new(None)),
         })
     }
@@ -212,8 +327,34 @@ pub fn open_op(params_json: &str) -> u64 {
             let query = params["query"].as_str().unwrap_or("").to_string();
             let mode = params["mode"].as_str().unwrap_or("fuzzy").to_string();
             let limit = params["limit"].as_u64().unwrap_or(100) as usize;
+            let opts = SearchOptions {
+                scope_path: params
+                    .get("scopePath")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| normalize_root(s).to_lowercase()),
+                scope_recursive: params
+                    .get("scopeRecursive")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+                match_path: params
+                    .get("matchPath")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                show_hidden: params
+                    .get("showHidden")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+                root_path: params
+                    .get("rootPath")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| normalize_root(s).to_lowercase()),
+            };
             spawn(session.clone(), move || {
-                run_search(&session, scan_id, &query, &mode, limit)
+                run_search(&session, scan_id, &query, &mode, limit, &opts)
             });
         }
         "content" => {
@@ -273,7 +414,9 @@ fn string_array(params: &Value, key: &str) -> Vec<String> {
 /// empty; Kotlin loops until a Done/Error event or `is_finished`.
 pub fn poll_op(id: u64, max: usize) -> Vec<OpEvent> {
     let Some(session) = get_session(id) else {
-        return Vec::new();
+        return vec![OpEvent::Error {
+            message: "session missing".into(),
+        }];
     };
     let Ok(mut q) = session.events.lock() else {
         return Vec::new();
@@ -331,11 +474,24 @@ pub fn close_op(id: u64) -> bool {
         .unwrap_or(false)
 }
 
-/// Page through a scan session's collected entries (analyzer/index UI).
+/// Page through a scan or index session's collected entries (analyzer/index UI).
 pub fn op_entries(id: u64, offset: usize, limit: usize) -> (usize, Vec<ScanEntry>) {
     let Some(session) = get_session(id) else {
         return (0, Vec::new());
     };
+    if let Ok(guard) = session.index.lock() {
+        if let Some(state) = guard.as_ref() {
+            let total = state.entries.len();
+            let slice = state
+                .entries
+                .iter()
+                .skip(offset)
+                .take(limit.max(1))
+                .map(|ie| ie.entry.clone())
+                .collect();
+            return (total, slice);
+        }
+    }
     let Ok(entries) = session.entries.lock() else {
         return (0, Vec::new());
     };
@@ -374,16 +530,16 @@ fn entry_from_metadata(path: &Path, md: &std::fs::Metadata) -> ScanEntry {
     }
 }
 
-/// Recursive walk with progress events. Symlinked directories are
-/// visited once (canonical set); `.metadata` entries are skipped
-/// (mirrors the local search rules). Returns false when cancelled.
+/// Recursive walk with progress events. Uses DirEntry::file_type() and
+/// a single metadata() call per entry (avoiding triple-stat + canonicalize
+/// overhead on Android FUSE); symlinks are skipped for loop safety and
+/// `.metadata` entries are skipped (mirrors local search rules).
 fn walk_into(
     roots: &[String],
     session: &Session,
     emit_progress: bool,
     mut on_entry: impl FnMut(&ScanEntry) -> bool,
 ) -> bool {
-    let mut visited: HashSet<PathBuf> = HashSet::new();
     let mut stack: Vec<PathBuf> = roots.iter().map(PathBuf::from).collect();
     let mut scanned_files: u64 = 0;
     let mut scanned_bytes: u64 = 0;
@@ -391,32 +547,47 @@ fn walk_into(
         if !session.wait_if_paused() {
             return false;
         }
-        if let Ok(canon) = std::fs::canonicalize(&dir) {
-            if !visited.insert(canon) {
-                continue;
-            }
-        }
         let read = match std::fs::read_dir(&dir) {
             Ok(r) => r,
             Err(_) => continue,
         };
-        let mut children: Vec<PathBuf> = read.flatten().map(|e| e.path()).collect();
-        children.sort();
-        // Push subdirs first (reversed) so files process in a stable order.
-        for child in children.iter().rev() {
-            let is_dir = child.is_dir();
-            if is_dir {
-                stack.push(child.clone());
-            }
-        }
-        for child in &children {
-            if child.file_name().map(|n| n.to_string_lossy() == ".metadata").unwrap_or(false) {
-                continue;
-            }
-            let Ok(md) = std::fs::metadata(child) else {
+        let mut subdirs: Vec<PathBuf> = Vec::new();
+        let mut entries_here: Vec<(PathBuf, ScanEntry)> = Vec::new();
+        for res in read {
+            let Ok(de) = res else {
                 continue;
             };
-            let entry = entry_from_metadata(child, &md);
+            let child = de.path();
+            if child
+                .file_name()
+                .map(|n| n.to_string_lossy() == ".metadata")
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let ft = match de.file_type() {
+                Ok(ft) => ft,
+                Err(_) => continue,
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let Ok(md) = de.metadata() else {
+                continue;
+            };
+            let entry = entry_from_metadata(&child, &md);
+            if entry.is_dir {
+                subdirs.push(child.clone());
+            }
+            entries_here.push((child, entry));
+        }
+        entries_here.sort_by(|a, b| a.0.cmp(&b.0));
+        subdirs.sort();
+        // Push subdirs reversed so traversal order stays deterministic.
+        for sub in subdirs.into_iter().rev() {
+            stack.push(sub);
+        }
+        for (_, entry) in entries_here {
             if !entry.is_dir {
                 scanned_files += 1;
                 scanned_bytes += entry.size.max(0) as u64;
@@ -530,123 +701,255 @@ fn save_index_file(file: &str, root: &str, entries: &[ScanEntry]) -> bool {
     std::fs::rename(&tmp, file).is_ok()
 }
 
-fn upsert_entry(entries: &mut Vec<ScanEntry>, entry: ScanEntry) {
-    if let Some(slot) = entries.iter_mut().find(|x| x.path == entry.path) {
-        *slot = entry;
-    } else {
-        entries.push(entry);
+fn should_skip_watch_dir(path: &Path) -> bool {
+    let mut prev: Option<&str> = None;
+    for comp in path.components() {
+        if let Some(s) = comp.as_os_str().to_str() {
+            if prev == Some("Android") && (s == "data" || s == "obb") {
+                return true;
+            }
+            prev = Some(s);
+        }
+    }
+    false
+}
+
+fn save_indexed_entries(file: &str, root: &str, entries: &[IndexedEntry]) -> bool {
+    let raw: Vec<ScanEntry> = entries.iter().map(|ie| ie.entry.clone()).collect();
+    save_index_file(file, root, &raw)
+}
+
+fn update_index_result(session: &Session, watcher_status: &str) {
+    let (files, bytes) = session
+        .index
+        .lock()
+        .ok()
+        .and_then(|g| {
+            g.as_ref().map(|state| {
+                let f = state.entries.iter().filter(|e| !e.entry.is_dir).count() as u64;
+                let b: u64 = state
+                    .entries
+                    .iter()
+                    .map(|e| e.entry.size.max(0) as u64)
+                    .sum();
+                (f, b)
+            })
+        })
+        .unwrap_or((0, 0));
+    if let Ok(mut slot) = session.result.lock() {
+        *slot = Some(json!({
+            "files": files,
+            "bytes": bytes,
+            "watcher": watcher_status,
+        }));
     }
 }
 
-fn remove_path_entries(entries: &mut Vec<ScanEntry>, path: &str) {
-    let prefix = format!("{path}/");
-    entries.retain(|x| x.path != path && !x.path.starts_with(&prefix));
-}
-
-fn apply_watched_path(session: &Session, entries: &mut Vec<ScanEntry>, path: &Path, root: &Path) {
+fn apply_watched_path(session: &Session, state: &mut IndexState, path: &Path, root: &Path) -> bool {
     let path_str = path.to_string_lossy().into_owned();
     if normalize_root(&path_str) == normalize_root(&root.to_string_lossy()) {
-        return;
+        return false;
+    }
+    if should_skip_watch_dir(path) {
+        return false;
     }
     if path.exists() {
-        if let Ok(md) = std::fs::metadata(path) {
+        if let Ok(md) = std::fs::symlink_metadata(path) {
+            if md.file_type().is_symlink() {
+                return false;
+            }
             let entry = entry_from_metadata(path, &md);
-            upsert_entry(entries, entry.clone());
-            if entry.is_dir {
+            let is_dir = entry.is_dir;
+            state.upsert(IndexedEntry::new(entry));
+            if is_dir {
                 // New directory: index its whole subtree.
                 let mut added: Vec<ScanEntry> = Vec::new();
-                let _ = walk_into(&[path_str.clone()], session, false, |e| {
+                let _ = walk_into(&[path_str], session, false, |e| {
                     added.push(e.clone());
                     true
                 });
                 for e in added {
-                    upsert_entry(entries, e);
+                    state.upsert(IndexedEntry::new(e));
                 }
             }
+            return true;
         }
+        false
     } else {
-        remove_path_entries(entries, &path_str);
+        state.remove_subtree(&path_str)
     }
 }
 
 fn run_index_watcher(session: Arc<Session>, root: String, file: String) {
-    use notify::{RecursiveMode, Watcher};
+    use notify::{EventKind, RecursiveMode, Watcher};
     let (tx, rx) = std::sync::mpsc::channel::<notify::Result<notify::Event>>();
     let mut watcher = match notify::recommended_watcher(tx) {
         Ok(w) => w,
-        Err(_) => return, // watcher unavailable: index still works statically
+        Err(e) => {
+            update_index_result(&session, &format!("unavailable:{e}"));
+            return;
+        }
     };
-    if watcher.watch(Path::new(&root), RecursiveMode::Recursive).is_err() {
-        return;
-    }
     let root_path = PathBuf::from(&root);
+    let watcher_status = match watcher.watch(&root_path, RecursiveMode::Recursive) {
+        Ok(()) => "recursive".to_string(),
+        Err(e) => {
+            // Android FUSE can fail RecursiveMode on restricted subdirs
+            // (Android/data, Android/obb) or max_user_watches. Fall back to
+            // non-recursive root + recursive readable top-level subdirs.
+            let mut watched_dirs = 0usize;
+            if watcher.watch(&root_path, RecursiveMode::NonRecursive).is_ok() {
+                watched_dirs += 1;
+            }
+            if let Ok(read) = std::fs::read_dir(&root_path) {
+                for de in read.flatten() {
+                    let p = de.path();
+                    if should_skip_watch_dir(&p) {
+                        continue;
+                    }
+                    let Ok(ft) = de.file_type() else {
+                        continue;
+                    };
+                    if ft.is_dir() && !ft.is_symlink() {
+                        if watcher.watch(&p, RecursiveMode::Recursive).is_ok() {
+                            watched_dirs += 1;
+                        }
+                    }
+                }
+            }
+            if watched_dirs == 0 {
+                update_index_result(&session, &format!("unavailable:{e}"));
+                return;
+            }
+            format!("partial:{watched_dirs}")
+        }
+    };
+    update_index_result(&session, &watcher_status);
+
+    let mut dirty = false;
+    let mut last_saved = std::time::Instant::now();
+    let persist_interval = Duration::from_secs(3);
+
     while !session.stop.load(Ordering::Relaxed) && !session.cancelled() {
-        // Batch events until a short quiet window, then apply + persist.
         let first = match rx.recv_timeout(Duration::from_millis(200)) {
-            Ok(ev) => ev,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Ok(ev) => Some(ev),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         };
-        let mut batch: Vec<PathBuf> = Vec::new();
-        let mut push_event = |ev: notify::Result<notify::Event>, batch: &mut Vec<PathBuf>| {
+        let mut batch: HashSet<PathBuf> = HashSet::new();
+        let mut collect_ev = |ev: notify::Result<notify::Event>, batch: &mut HashSet<PathBuf>| {
             if let Ok(ev) = ev {
-                batch.extend(ev.paths);
+                match ev.kind {
+                    EventKind::Create(_)
+                    | EventKind::Modify(_)
+                    | EventKind::Remove(_)
+                    | EventKind::Any => {
+                        for p in ev.paths {
+                            batch.insert(p);
+                        }
+                    }
+                    _ => {}
+                }
             }
         };
-        push_event(first, &mut batch);
-        loop {
-            match rx.recv_timeout(Duration::from_millis(120)) {
-                Ok(ev) => push_event(ev, &mut batch),
-                Err(_) => break,
+        if let Some(ev) = first {
+            collect_ev(ev, &mut batch);
+            loop {
+                match rx.recv_timeout(Duration::from_millis(120)) {
+                    Ok(ev) => collect_ev(ev, &mut batch),
+                    Err(_) => break,
+                }
             }
         }
-        if batch.is_empty() {
-            continue;
+        if !batch.is_empty() {
+            let mut changed = false;
+            if let Ok(mut guard) = session.index.lock() {
+                if let Some(state) = guard.as_mut() {
+                    for p in &batch {
+                        if apply_watched_path(&session, state, p, &root_path) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if changed {
+                dirty = true;
+                update_index_result(&session, &watcher_status);
+            }
         }
-        let mut entries = match session.entries.lock() {
-            Ok(g) => g,
-            Err(_) => break,
-        };
-        for p in &batch {
-            apply_watched_path(&session, &mut entries, p, &root_path);
+        if dirty && last_saved.elapsed() >= persist_interval {
+            let snapshot = session
+                .index
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|s| Arc::clone(&s.entries)));
+            if let Some(entries) = snapshot {
+                if save_indexed_entries(&file, &root, &entries) {
+                    dirty = false;
+                    last_saved = std::time::Instant::now();
+                }
+            }
         }
-        let snapshot: Vec<ScanEntry> = entries.clone();
-        drop(entries);
-        let _ = save_index_file(&file, &root, &snapshot);
+    }
+    if dirty {
+        let snapshot = session
+            .index
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|s| Arc::clone(&s.entries)));
+        if let Some(entries) = snapshot {
+            let _ = save_indexed_entries(&file, &root, &entries);
+        }
     }
 }
 
 fn run_index(session: &Session, session_arc: &Arc<Session>, root: &str, file: &str) {
     let root_norm = normalize_root(root);
     let loaded = load_index_file(file, &root_norm);
-    let entries: Vec<ScanEntry> = match loaded {
-        Some(entries) => entries,
+    let (files, bytes): (u64, u64) = match loaded {
+        Some(raw) => {
+            let files = raw.iter().filter(|e| !e.is_dir).count() as u64;
+            let bytes: u64 = raw.iter().map(|e| e.size.max(0) as u64).sum();
+            let state = IndexState::from_scan_entries(raw);
+            if let Ok(mut slot) = session.index.lock() {
+                *slot = Some(state);
+            }
+            (files, bytes)
+        }
         None => {
-            // First run (or stale root): full scan, then persist. Entries
-            // land directly in the session slot as the walk finds them, so
-            // searches already work over the partial index while the first
-            // scan is still running.
+            // Initialize empty index state immediately so concurrent searches
+            // see partial batches as they flush during the first scan.
+            if let Ok(mut slot) = session.index.lock() {
+                *slot = Some(IndexState::empty());
+            }
             let p = Path::new(root);
             if p.is_file() {
                 if let Ok(md) = std::fs::metadata(p) {
                     let entry = entry_from_metadata(p, &md);
-                    if let Ok(mut slot) = session.entries.lock() {
-                        slot.push(entry);
+                    if let Ok(mut slot) = session.index.lock() {
+                        if let Some(state) = slot.as_mut() {
+                            state.upsert(IndexedEntry::new(entry));
+                        }
                     }
                 }
             } else if p.is_dir() {
-                // Batched slot writes (wave 8): entries accumulate locally
-                // and flush into the session slot every 1024, keeping the
-                // partial index searchable during the first scan without a
-                // mutex lock + clone per entry on whole-storage walks.
+                // Flush every 256 entries OR 250ms so partial results show
+                // up quickly on slow Android FUSE trees without locking per entry.
                 let walk_session = session_arc.clone();
-                let mut pending: Vec<ScanEntry> = Vec::with_capacity(1024);
+                let mut pending: Vec<IndexedEntry> = Vec::with_capacity(256);
+                let mut last_flush = std::time::Instant::now();
+                let flush_interval = Duration::from_millis(250);
                 let ok = walk_into(&[root.to_string()], session, true, |e| {
-                    pending.push(e.clone());
-                    if pending.len() >= 1024 {
-                        if let Ok(mut slot) = walk_session.entries.lock() {
-                            slot.append(&mut pending);
+                    pending.push(IndexedEntry::new(e.clone()));
+                    if pending.len() >= 256 || last_flush.elapsed() >= flush_interval {
+                        if let Ok(mut slot) = walk_session.index.lock() {
+                            if let Some(state) = slot.as_mut() {
+                                for item in pending.drain(..) {
+                                    state.upsert(item);
+                                }
+                            }
                         }
+                        last_flush = std::time::Instant::now();
                     }
                     true
                 });
@@ -655,25 +958,33 @@ fn run_index(session: &Session, session_arc: &Arc<Session>, root: &str, file: &s
                     return;
                 }
                 if !pending.is_empty() {
-                    if let Ok(mut slot) = session_arc.entries.lock() {
-                        slot.append(&mut pending);
+                    if let Ok(mut slot) = session_arc.index.lock() {
+                        if let Some(state) = slot.as_mut() {
+                            for item in pending.drain(..) {
+                                state.upsert(item);
+                            }
+                        }
                     }
                 }
             }
-            let snapshot: Vec<ScanEntry> = session
-                .entries
+            let snapshot = session
+                .index
                 .lock()
-                .map(|g| g.clone())
-                .unwrap_or_default();
-            let _ = save_index_file(file, &root_norm, &snapshot);
-            snapshot
+                .ok()
+                .and_then(|g| g.as_ref().map(|s| Arc::clone(&s.entries)));
+            let (files, bytes) = match snapshot {
+                Some(entries) => {
+                    let f = entries.iter().filter(|e| !e.entry.is_dir).count() as u64;
+                    let b: u64 = entries.iter().map(|e| e.entry.size.max(0) as u64).sum();
+                    let _ = save_indexed_entries(file, &root_norm, &entries);
+                    (f, b)
+                }
+                None => (0, 0),
+            };
+            (files, bytes)
         }
     };
-    let files = entries.iter().filter(|e| !e.is_dir).count() as u64;
-    let bytes: u64 = entries.iter().map(|e| e.size.max(0) as u64).sum();
-    if let Ok(mut slot) = session.entries.lock() {
-        *slot = entries;
-    }
+    update_index_result(session, "starting");
     session.emit(OpEvent::Done { files, bytes });
     session.finish();
     // Watcher runs for the session lifetime (until close/cancel) so later
@@ -881,6 +1192,15 @@ fn fuzzy_score(query: &str, text: &str) -> Option<f32> {
 
 const DAY_MS: i64 = 86_400_000;
 
+#[derive(Debug, Clone)]
+struct SearchOptions {
+    scope_path: Option<String>,
+    scope_recursive: bool,
+    match_path: bool,
+    show_hidden: bool,
+    root_path: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 enum SizeCond {
     Gt(u64),
@@ -925,9 +1245,8 @@ fn flush_query_token(
 ) {
     let t = token.trim();
     if !t.is_empty() {
-        let term = parse_query_term(t, now_ms);
         if let Some(group) = groups.last_mut() {
-            group.push(term);
+            parse_query_terms(t, now_ms, group);
         }
     }
     token.clear();
@@ -956,7 +1275,7 @@ fn parse_everything_query(query: &str, now_ms: i64) -> Vec<Vec<QueryTerm>> {
     groups
 }
 
-fn parse_query_term(raw: &str, now_ms: i64) -> QueryTerm {
+fn parse_query_terms(raw: &str, now_ms: i64, out: &mut Vec<QueryTerm>) {
     let (negated, body) = match raw.strip_prefix('!') {
         Some(rest) if !rest.is_empty() => (true, rest),
         _ => (false, raw),
@@ -964,6 +1283,40 @@ fn parse_query_term(raw: &str, now_ms: i64) -> QueryTerm {
     let lower = body.to_lowercase();
     let mk = |kind: TermKind| QueryTerm { negated, kind };
 
+    if let Some(rest) = lower.strip_prefix("folder:") {
+        let rest = rest.trim();
+        if rest.is_empty() {
+            out.push(mk(TermKind::TypeDir(true)));
+            return;
+        } else if !negated {
+            out.push(QueryTerm {
+                negated: false,
+                kind: TermKind::TypeDir(true),
+            });
+            out.push(QueryTerm {
+                negated: false,
+                kind: TermKind::Text(rest.to_string()),
+            });
+            return;
+        }
+    }
+    if let Some(rest) = lower.strip_prefix("file:") {
+        let rest = rest.trim();
+        if rest.is_empty() {
+            out.push(mk(TermKind::TypeDir(false)));
+            return;
+        } else if !negated {
+            out.push(QueryTerm {
+                negated: false,
+                kind: TermKind::TypeDir(false),
+            });
+            out.push(QueryTerm {
+                negated: false,
+                kind: TermKind::Text(rest.to_string()),
+            });
+            return;
+        }
+    }
     if let Some(rest) = lower.strip_prefix("ext:") {
         let exts: Vec<String> = rest
             .split([',', ';'])
@@ -971,39 +1324,46 @@ fn parse_query_term(raw: &str, now_ms: i64) -> QueryTerm {
             .filter(|e| !e.is_empty())
             .collect();
         if !exts.is_empty() {
-            return mk(TermKind::Ext(exts));
+            out.push(mk(TermKind::Ext(exts)));
+            return;
         }
     }
     if let Some(rest) = lower.strip_prefix("path:") {
         let rest = rest.trim();
         if !rest.is_empty() {
-            return mk(TermKind::Path(rest.to_string()));
+            out.push(mk(TermKind::Path(rest.to_string())));
+            return;
         }
     }
     if let Some(rest) = lower.strip_prefix("size:") {
         if let Some(cond) = parse_size_cond(rest) {
-            return mk(TermKind::Size(cond));
+            out.push(mk(TermKind::Size(cond)));
+            return;
         }
     }
     if let Some(rest) = lower.strip_prefix("dm:") {
         if let Some(cond) = parse_dm_cond(rest, now_ms) {
-            return mk(TermKind::Dm(cond));
+            out.push(mk(TermKind::Dm(cond)));
+            return;
         }
     }
     if let Some(rest) = lower.strip_prefix("type:") {
-        return match rest.trim() {
-            "folder" | "dir" | "directory" => mk(TermKind::TypeDir(true)),
-            "file" => mk(TermKind::TypeDir(false)),
-            _ => mk(TermKind::Text(lower)),
+        let kind = match rest.trim() {
+            "folder" | "dir" | "directory" => TermKind::TypeDir(true),
+            "file" => TermKind::TypeDir(false),
+            _ => TermKind::Text(lower),
         };
+        out.push(mk(kind));
+        return;
     }
     if let Some(rest) = body.strip_prefix("*.") {
         let ext = rest.trim().to_lowercase();
         if !ext.is_empty() && !ext.contains('*') && !ext.contains('?') {
-            return mk(TermKind::Ext(vec![ext]));
+            out.push(mk(TermKind::Ext(vec![ext])));
+            return;
         }
     }
-    mk(TermKind::Text(lower))
+    out.push(mk(TermKind::Text(lower)));
 }
 
 fn parse_size_value(s: &str) -> Option<u64> {
@@ -1037,7 +1397,17 @@ fn parse_size_value(s: &str) -> Option<u64> {
 }
 
 fn parse_size_cond(s: &str) -> Option<SizeCond> {
-    let s = s.trim();
+    let s = s.trim().to_lowercase();
+    match s.as_str() {
+        "empty" => return Some(SizeCond::Eq(0)),
+        "tiny" => return Some(SizeCond::Range(1, 10 * 1024)),
+        "small" => return Some(SizeCond::Range(10 * 1024 + 1, 100 * 1024)),
+        "medium" => return Some(SizeCond::Range(100 * 1024 + 1, 1024 * 1024)),
+        "large" => return Some(SizeCond::Range(1024 * 1024 + 1, 16 * 1024 * 1024)),
+        "huge" => return Some(SizeCond::Range(16 * 1024 * 1024 + 1, 128 * 1024 * 1024)),
+        "gigantic" => return Some(SizeCond::Gt(128 * 1024 * 1024)),
+        _ => {}
+    }
     if let Some((a, b)) = s.split_once("..") {
         let lo = parse_size_value(a)?;
         let hi = parse_size_value(b)?;
@@ -1054,7 +1424,7 @@ fn parse_size_cond(s: &str) -> Option<SizeCond> {
     } else if let Some(r) = s.strip_prefix('=') {
         ("=", r)
     } else {
-        ("=", s)
+        ("=", s.as_str())
     };
     let v = parse_size_value(rest)?;
     Some(match op {
@@ -1076,6 +1446,21 @@ fn civil_to_epoch_ms(y: i64, m: u32, d: u32) -> Option<i64> {
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe - 719_468;
     Some(days * DAY_MS)
+}
+
+/// Howard Hinnant's civil_from_days (inverse of days_from_civil, UTC).
+fn epoch_ms_to_civil(ms: i64) -> (i64, u32, u32) {
+    let z = ms.div_euclid(DAY_MS) + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y, m as u32, d as u32)
 }
 
 fn parse_dm_day(s: &str) -> Option<i64> {
@@ -1136,6 +1521,42 @@ fn parse_dm_cond(s: &str, now_ms: i64) -> Option<DmCond> {
     match s.as_str() {
         "today" => return Some(DmCond::Day(today_start)),
         "yesterday" => return Some(DmCond::Day(today_start - DAY_MS)),
+        "thisweek" => {
+            let dow = (now_ms.div_euclid(DAY_MS) + 3).rem_euclid(7);
+            let start = today_start - dow * DAY_MS;
+            return Some(DmCond::Range(start, start + 7 * DAY_MS));
+        }
+        "lastweek" => {
+            let dow = (now_ms.div_euclid(DAY_MS) + 3).rem_euclid(7);
+            let start = today_start - (dow + 7) * DAY_MS;
+            return Some(DmCond::Range(start, start + 7 * DAY_MS));
+        }
+        "thismonth" => {
+            let (y, m, _) = epoch_ms_to_civil(now_ms);
+            let start = civil_to_epoch_ms(y, m, 1)?;
+            let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+            let end = civil_to_epoch_ms(ny, nm, 1)?;
+            return Some(DmCond::Range(start, end));
+        }
+        "lastmonth" => {
+            let (y, m, _) = epoch_ms_to_civil(now_ms);
+            let end = civil_to_epoch_ms(y, m, 1)?;
+            let (py, pm) = if m == 1 { (y - 1, 12) } else { (y, m - 1) };
+            let start = civil_to_epoch_ms(py, pm, 1)?;
+            return Some(DmCond::Range(start, end));
+        }
+        "thisyear" => {
+            let (y, _, _) = epoch_ms_to_civil(now_ms);
+            let start = civil_to_epoch_ms(y, 1, 1)?;
+            let end = civil_to_epoch_ms(y + 1, 1, 1)?;
+            return Some(DmCond::Range(start, end));
+        }
+        "lastyear" => {
+            let (y, _, _) = epoch_ms_to_civil(now_ms);
+            let start = civil_to_epoch_ms(y - 1, 1, 1)?;
+            let end = civil_to_epoch_ms(y, 1, 1)?;
+            return Some(DmCond::Range(start, end));
+        }
         _ => {}
     }
     if let Some(cond) = parse_dm_within(&s, now_ms) {
@@ -1202,57 +1623,101 @@ fn glob_match(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
-fn eval_query_term(
-    kind: &TermKind,
-    entry: &ScanEntry,
-    name_lower: &str,
-    path_lower: &str,
-) -> Option<f32> {
+fn is_word_boundary(ch: char) -> bool {
+    matches!(ch, ' ' | '_' | '-' | '.' | '(' | ')' | '[' | ']' | '/')
+}
+
+fn text_match_score(name_lower: &str, term: &str) -> Option<f32> {
+    let idx = name_lower.find(term)?;
+    if name_lower == term {
+        return Some(10.0);
+    }
+    let stem = name_lower
+        .rsplit_once('.')
+        .map(|(s, _)| s)
+        .unwrap_or(name_lower);
+    if stem == term {
+        return Some(9.0);
+    }
+    if idx == 0 {
+        return Some(7.0);
+    }
+    if let Some(prev) = name_lower[..idx].chars().next_back() {
+        if is_word_boundary(prev) {
+            return Some(5.0);
+        }
+    }
+    Some(3.0)
+}
+
+fn is_hidden_relative(ie: &IndexedEntry, base_lower: Option<&str>) -> bool {
+    if ie.entry.name.starts_with('.') {
+        return true;
+    }
+    let rel = match base_lower {
+        Some(base) if base != "/" => ie
+            .path_lower
+            .strip_prefix(base)
+            .and_then(|s| s.strip_prefix('/'))
+            .unwrap_or(ie.path_lower.as_str()),
+        _ => ie.path_lower.as_str(),
+    };
+    if let Some((parent_rel, _)) = rel.rsplit_once('/') {
+        parent_rel.split('/').any(|seg| seg.starts_with('.'))
+    } else {
+        false
+    }
+}
+
+fn eval_query_term(kind: &TermKind, ie: &IndexedEntry, match_path: bool) -> Option<f32> {
     match kind {
         TermKind::Text(term) => {
+            let check_path = match_path || term.contains('/');
             if term.contains('*') || term.contains('?') {
-                if glob_match(term, name_lower) {
-                    Some(0.9)
-                } else if glob_match(term, path_lower) {
-                    Some(0.5)
+                if glob_match(term, &ie.name_lower) {
+                    Some(6.0)
+                } else if check_path && glob_match(term, &ie.path_lower) {
+                    Some(1.0)
                 } else {
                     None
                 }
-            } else if name_lower.contains(term.as_str()) {
+            } else if let Some(s) = text_match_score(&ie.name_lower, term) {
+                Some(s)
+            } else if check_path && ie.path_lower.contains(term.as_str()) {
                 Some(1.0)
-            } else if path_lower.contains(term.as_str()) {
-                Some(0.6)
             } else {
                 None
             }
         }
         TermKind::Ext(exts) => {
-            let ext = name_lower.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
-            if !ext.is_empty() && exts.iter().any(|e| e == ext) {
+            if ie.entry.is_dir || ie.ext_lower.is_empty() {
+                return None;
+            }
+            if exts.iter().any(|e| e == &ie.ext_lower) {
                 Some(0.5)
             } else {
                 None
             }
         }
         TermKind::Path(needle) => {
-            if path_lower.contains(needle.as_str()) {
-                Some(0.5)
+            if ie.path_lower.contains(needle.as_str()) {
+                Some(1.0)
             } else {
                 None
             }
         }
         TermKind::TypeDir(is_dir) => {
-            if entry.is_dir == *is_dir {
-                Some(0.3)
+            if ie.entry.is_dir == *is_dir {
+                Some(0.5)
             } else {
                 None
             }
         }
         TermKind::Size(cond) => {
-            if entry.size < 0 {
+            if ie.entry.size < 0 {
                 return None;
             }
-            let size = entry.size as u64;
+            let size = ie.entry.size as u64;
             let ok = match cond {
                 SizeCond::Gt(v) => size > *v,
                 SizeCond::Ge(v) => size >= *v,
@@ -1261,10 +1726,10 @@ fn eval_query_term(
                 SizeCond::Eq(v) => size == *v,
                 SizeCond::Range(lo, hi) => size >= *lo && size <= *hi,
             };
-            if ok { Some(0.3) } else { None }
+            if ok { Some(0.5) } else { None }
         }
         TermKind::Dm(cond) => {
-            let m = entry.mtime_ms;
+            let m = ie.entry.mtime_ms;
             let ok = match cond {
                 DmCond::Day(start) => m >= *start && m < start + DAY_MS,
                 DmCond::GtDay(start) => m >= start + DAY_MS,
@@ -1274,22 +1739,24 @@ fn eval_query_term(
                 DmCond::WithinLast(after) => m > *after,
                 DmCond::Range(lo, hi) => m >= *lo && m < *hi,
             };
-            if ok { Some(0.3) } else { None }
+            if ok { Some(0.5) } else { None }
         }
     }
 }
 
 /// Score for one entry against the parsed query; None when no OR group
 /// matches (all positive terms present, no negated term present).
-fn entry_score(groups: &[Vec<QueryTerm>], entry: &ScanEntry) -> Option<f32> {
-    let name_lower = entry.name.to_lowercase();
-    let path_lower = entry.path.to_lowercase();
+fn entry_score_indexed(
+    groups: &[Vec<QueryTerm>],
+    ie: &IndexedEntry,
+    match_path: bool,
+) -> Option<f32> {
     let mut best: Option<f32> = None;
     for group in groups {
         let mut score = 0.0f32;
         let mut ok = true;
         for term in group {
-            let hit = eval_query_term(&term.kind, entry, &name_lower, &path_lower);
+            let hit = eval_query_term(&term.kind, ie, match_path);
             match (term.negated, hit) {
                 (true, Some(_)) => {
                     ok = false;
@@ -1310,66 +1777,120 @@ fn entry_score(groups: &[Vec<QueryTerm>], entry: &ScanEntry) -> Option<f32> {
     best
 }
 
-fn run_search(session: &Session, scan_id: u64, query: &str, mode: &str, limit: usize) {
-    let Some(source) = get_session(scan_id) else {
-        session.fail("search source session missing".into());
-        return;
-    };
-    let entries: Vec<ScanEntry> = source
+#[cfg(test)]
+fn entry_score(groups: &[Vec<QueryTerm>], entry: &ScanEntry) -> Option<f32> {
+    entry_score_indexed(groups, &IndexedEntry::new(entry.clone()), false)
+}
+
+fn snapshot_source_entries(source: &Session) -> Arc<Vec<IndexedEntry>> {
+    if let Ok(guard) = source.index.lock() {
+        if let Some(state) = guard.as_ref() {
+            return Arc::clone(&state.entries);
+        }
+    }
+    let raw = source
         .entries
         .lock()
         .map(|g| g.clone())
         .unwrap_or_default();
-    let mut hits: Vec<(f32, ScanEntry)> = Vec::new();
-    if mode == "everything" {
+    Arc::new(raw.into_iter().map(IndexedEntry::new).collect())
+}
+
+fn run_search(
+    session: &Session,
+    scan_id: u64,
+    query: &str,
+    mode: &str,
+    limit: usize,
+    opts: &SearchOptions,
+) {
+    let Some(source) = get_session(scan_id) else {
+        session.fail("search source session missing".into());
+        return;
+    };
+    let entries = snapshot_source_entries(&source);
+    let scope_prefix = opts.scope_path.as_deref().map(|s| {
+        if s == "/" {
+            "/".to_string()
+        } else {
+            format!("{s}/")
+        }
+    });
+    let hidden_base = opts.scope_path.as_deref().or(opts.root_path.as_deref());
+
+    let mut hits: Vec<(f32, usize)> = Vec::new();
+    let everything_groups = if mode == "everything" {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
-        let groups = parse_everything_query(query, now_ms);
-        for entry in &entries {
-            if !session.wait_if_paused() {
-                session.fail("cancelled".into());
-                return;
-            }
-            if let Some(score) = entry_score(&groups, entry) {
-                hits.push((score, entry.clone()));
+        Some(parse_everything_query(query, now_ms))
+    } else {
+        None
+    };
+    let q_lower = query.to_lowercase();
+
+    for (idx, ie) in entries.iter().enumerate() {
+        if idx % 256 == 0 && !session.wait_if_paused() {
+            session.fail("cancelled".into());
+            return;
+        }
+        if let Some(scope) = opts.scope_path.as_deref() {
+            if opts.scope_recursive {
+                let prefix = scope_prefix.as_deref().unwrap_or("");
+                if !ie.path_lower.starts_with(prefix) {
+                    continue;
+                }
+            } else if ie.parent_lower != scope {
+                continue;
             }
         }
-    } else {
-        let q = query.to_lowercase();
-        for entry in &entries {
-            if !session.wait_if_paused() {
-                session.fail("cancelled".into());
-                return;
-            }
-            let score = if mode == "substring" {
-                if entry.name.to_lowercase().contains(&q) {
-                    Some(1.0)
-                } else if entry.path.to_lowercase().contains(&q) {
-                    Some(0.6)
-                } else {
-                    None
-                }
+        if !opts.show_hidden && is_hidden_relative(ie, hidden_base) {
+            continue;
+        }
+        let score = if let Some(groups) = everything_groups.as_ref() {
+            entry_score_indexed(groups, ie, opts.match_path)
+        } else if mode == "substring" {
+            if let Some(s) = text_match_score(&ie.name_lower, &q_lower) {
+                Some(s)
+            } else if opts.match_path && ie.path_lower.contains(&q_lower) {
+                Some(1.0)
             } else {
-                fuzzy_score(query, &entry.name).map(|s| {
-                    let path_bonus = fuzzy_score(query, &entry.path).unwrap_or(0.0) * 0.15;
-                    (s + path_bonus).min(1.0)
-                })
-            };
-            if let Some(score) = score {
-                hits.push((score, entry.clone()));
+                None
             }
+        } else {
+            fuzzy_score(query, &ie.entry.name).map(|s| {
+                if opts.match_path {
+                    let path_bonus = fuzzy_score(query, &ie.entry.path).unwrap_or(0.0) * 0.15;
+                    (s + path_bonus).min(1.0)
+                } else {
+                    s
+                }
+            })
+        };
+        if let Some(score) = score {
+            hits.push((score, idx));
         }
     }
-    hits.sort_by(|a, b| {
+
+    let cmp = |a: &(f32, usize), b: &(f32, usize)| {
         b.0.partial_cmp(&a.0)
             .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.1.name.to_lowercase().cmp(&b.1.name.to_lowercase()))
-            .then_with(|| a.1.path.cmp(&b.1.path))
-    });
+            .then_with(|| entries[b.1].entry.is_dir.cmp(&entries[a.1].entry.is_dir))
+            .then_with(|| entries[a.1].name_lower.len().cmp(&entries[b.1].name_lower.len()))
+            .then_with(|| entries[a.1].name_lower.cmp(&entries[b.1].name_lower))
+            .then_with(|| entries[a.1].entry.path.cmp(&entries[b.1].entry.path))
+    };
+    let cap = limit.max(1);
+    if hits.len() > cap {
+        hits.select_nth_unstable_by(cap - 1, cmp);
+        hits.truncate(cap);
+    }
+    hits.sort_by(cmp);
+
     let mut emitted: u64 = 0;
-    for (score, entry) in hits.iter().take(limit.max(1)) {
+    for (score, idx) in &hits {
+        let entry = &entries[*idx].entry;
         emitted += 1;
         session.emit(OpEvent::Hit {
             path: entry.path.clone(),
@@ -1485,7 +2006,10 @@ fn full_hash(path: &str) -> Option<String> {
 fn run_dedupe(session: &Session, scan_id: u64, roots: &[String]) {
     let entries: Vec<ScanEntry> = if scan_id != 0 {
         match get_session(scan_id) {
-            Some(s) => s.entries.lock().map(|g| g.clone()).unwrap_or_default(),
+            Some(s) => snapshot_source_entries(&s)
+                .iter()
+                .map(|ie| ie.entry.clone())
+                .collect(),
             None => {
                 session.fail("dedupe source session missing".into());
                 return;
@@ -2002,8 +2526,10 @@ mod tests {
         let dir = qentry("Videos", "/sdcard/Videos", true, 0, now);
         assert!(qwins("type:folder", &dir, now));
         assert!(!qwins("ext:mp4", &dir, now));
+        // Everything preset: huge = 16 MB..128 MB (20 MB matches).
+        assert!(qwins("size:huge", &big, now));
         // Unknown size value degrades to a text term (no crash, no match).
-        assert!(!qwins("size:huge", &big, now));
+        assert!(!qwins("size:unknownpreset", &big, now));
     }
 
     #[test]
@@ -2095,6 +2621,127 @@ mod tests {
         assert!(close_op(index));
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&filedir);
+    }
+
+    #[test]
+    fn everything_filename_only_by_default_and_match_path_opt_in() {
+        let now = civil_to_epoch_ms(2024, 6, 15).unwrap();
+        let ie = IndexedEntry::new(qentry(
+            "cat.jpg",
+            "/storage/emulated/0/Pictures/cat.jpg",
+            false,
+            100,
+            now,
+        ));
+        let groups_storage = parse_everything_query("storage", now);
+        assert!(entry_score_indexed(&groups_storage, &ie, false).is_none());
+        assert!(entry_score_indexed(&groups_storage, &ie, true).is_some());
+        let groups_slash = parse_everything_query("pictures/cat", now);
+        assert!(entry_score_indexed(&groups_slash, &ie, false).is_some());
+        let groups_path = parse_everything_query("path:emulated cat", now);
+        assert!(entry_score_indexed(&groups_path, &ie, false).is_some());
+    }
+
+    #[test]
+    fn everything_ext_ignores_directories_and_aliases_work() {
+        let now = civil_to_epoch_ms(2024, 6, 15).unwrap() + 12 * 3_600_000;
+        let dir = IndexedEntry::new(qentry("backup.zip", "/root/backup.zip", true, 0, now));
+        let file = IndexedEntry::new(qentry("backup.zip", "/root/backup.zip", false, 0, now));
+        assert!(entry_score_indexed(&parse_everything_query("ext:zip", now), &dir, false).is_none());
+        assert!(entry_score_indexed(&parse_everything_query("ext:zip", now), &file, false).is_some());
+        assert!(entry_score_indexed(&parse_everything_query("folder:", now), &dir, false).is_some());
+        assert!(entry_score_indexed(&parse_everything_query("folder:", now), &file, false).is_none());
+        assert!(entry_score_indexed(&parse_everything_query("file:", now), &file, false).is_some());
+        assert!(entry_score_indexed(&parse_everything_query("size:empty", now), &file, false).is_some());
+        let big = IndexedEntry::new(qentry("movie.mp4", "/root/movie.mp4", false, 5 * 1024 * 1024, now));
+        assert!(entry_score_indexed(&parse_everything_query("size:large", now), &big, false).is_some());
+        // 2024-06-15 is Saturday; Monday 2024-06-10 starts thisweek.
+        let this_week = IndexedEntry::new(qentry("w.txt", "/root/w.txt", false, 1, civil_to_epoch_ms(2024, 6, 10).unwrap()));
+        let last_week = IndexedEntry::new(qentry("lw.txt", "/root/lw.txt", false, 1, civil_to_epoch_ms(2024, 6, 9).unwrap()));
+        assert!(entry_score_indexed(&parse_everything_query("dm:thisweek", now), &this_week, false).is_some());
+        assert!(entry_score_indexed(&parse_everything_query("dm:thisweek", now), &last_week, false).is_none());
+        assert!(entry_score_indexed(&parse_everything_query("dm:lastweek", now), &last_week, false).is_some());
+        assert!(entry_score_indexed(&parse_everything_query("dm:thismonth", now), &last_week, false).is_some());
+        assert!(entry_score_indexed(&parse_everything_query("dm:thisyear", now), &last_week, false).is_some());
+        assert_eq!(epoch_ms_to_civil(civil_to_epoch_ms(2024, 6, 15).unwrap()), (2024, 6, 15));
+        assert_eq!(epoch_ms_to_civil(civil_to_epoch_ms(2000, 2, 29).unwrap()), (2000, 2, 29));
+    }
+
+    #[test]
+    fn everything_scope_hidden_and_ranking() {
+        let root = temp_root("scope");
+        write_file(&root.join("Download/alpha.txt"), b"1");
+        write_file(&root.join("Download/beta.txt"), b"2");
+        write_file(&root.join("Download/sub/alpha_nested.txt"), b"3");
+        write_file(&root.join("Downloads/alpha_sibling.txt"), b"4");
+        for i in 0..10 {
+            write_file(&root.join(format!(".thumbnails/alpha_{i}.jpg")), b"x");
+        }
+        write_file(&root.join("Pictures/alpha_real.jpg"), b"y");
+
+        let scan = open_op(&json!({"kind":"scan","roots":[root.to_string_lossy()]}).to_string());
+        drain_until_finished(scan, 15);
+
+        // OR query scoped non-recursively to Download must not leak Downloads or sub/.
+        let dl = root.join("Download").to_string_lossy().into_owned();
+        let scoped = open_op(
+            &json!({
+                "kind":"search",
+                "scanSession":scan,
+                "query":"alpha | beta",
+                "mode":"everything",
+                "limit":50,
+                "scopePath":dl,
+                "scopeRecursive":false,
+                "showHidden":false,
+                "rootPath":root.to_string_lossy()
+            })
+            .to_string(),
+        );
+        let hits: Vec<String> = drain_until_finished(scoped, 15)
+            .into_iter()
+            .filter_map(|e| match e {
+                OpEvent::Hit { name, .. } => Some(name),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        assert!(hits.contains(&"alpha.txt".to_string()));
+        assert!(hits.contains(&"beta.txt".to_string()));
+
+        // Hidden dot-dir files must not starve visible hits before `limit`.
+        let vis = open_op(
+            &json!({
+                "kind":"search",
+                "scanSession":scan,
+                "query":"alpha",
+                "mode":"everything",
+                "limit":5,
+                "showHidden":false,
+                "rootPath":root.to_string_lossy()
+            })
+            .to_string(),
+        );
+        let vis_hits: Vec<String> = drain_until_finished(vis, 15)
+            .into_iter()
+            .filter_map(|e| match e {
+                OpEvent::Hit { name, .. } => Some(name),
+                _ => None,
+            })
+            .collect();
+        assert!(vis_hits.contains(&"alpha_real.jpg".to_string()), "{vis_hits:?}");
+        assert!(!vis_hits.iter().any(|n| n.ends_with(".jpg") && n.starts_with("alpha_0")), "{vis_hits:?}");
+        // Stem match "alpha" -> "alpha.txt" ranks ahead of prefix matches.
+        assert_eq!(vis_hits[0], "alpha.txt", "{vis_hits:?}");
+
+        let _ = close_op(scan);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn poll_missing_session_returns_error() {
+        let evs = poll_op(999_999_999, 10);
+        assert!(matches!(evs.as_slice(), [OpEvent::Error { .. }]), "{evs:?}");
     }
 
 }

@@ -283,9 +283,21 @@ fun FileExplorer(
         if (dualPane) secondPaneState.triggerLoad()
     }
 
-    BackHandler(enabled = appState.canGoBack || appState.selectionManager.selectedItems.isNotEmpty()) {
+    BackHandler(
+        enabled = appState.isSearchUIActive ||
+            appState.isSearchMode ||
+            appState.canGoBack ||
+            appState.selectionManager.selectedItems.isNotEmpty()
+    ) {
         if (appState.selectionManager.selectedItems.isNotEmpty()) {
             appState.selectionManager.clear()
+        } else if (appState.isSearchUIActive || appState.isSearchMode) {
+            val wasSearchMode = appState.isSearchMode
+            appState.isSearchUIActive = false
+            appState.clearSearch(clearQuery = true)
+            if (wasSearchMode) {
+                appState.triggerLoad()
+            }
         } else {
             appState.goBack()
         }
@@ -493,11 +505,7 @@ fun FileExplorer(
                                         appState = appState,
                                         onMenuClick = { scope.launch { drawerState.open() } }
                                     )
-                                    SearchButton(
-                                        appState = appState,
-                                        searchQuery = TextFieldValue(""),
-                                        searchSubfolders = SettingsManager.searchSubfolders.value
-                                    )
+                                    SearchButton(appState = appState)
                                 }
                             }
                         }

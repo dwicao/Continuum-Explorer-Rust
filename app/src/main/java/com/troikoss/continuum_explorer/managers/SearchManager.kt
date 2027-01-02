@@ -2,6 +2,7 @@ package com.troikoss.continuum_explorer.managers
 
 import android.content.Context
 import android.net.Uri
+import android.os.Environment
 import android.webkit.MimeTypeMap
 import androidx.documentfile.provider.DocumentFile
 import com.troikoss.continuum_explorer.managers.VideoManager
@@ -10,6 +11,7 @@ import com.troikoss.continuum_explorer.model.StorageProvider
 import com.troikoss.continuum_explorer.model.UniversalFile
 import com.troikoss.continuum_explorer.providers.LocalProvider
 import com.troikoss.continuum_explorer.providers.SafProvider
+import com.troikoss.continuum_explorer.providers.StorageProviders
 import com.troikoss.continuum_explorer.utils.AppConfigurations
 import com.troikoss.continuum_explorer.utils.RestrictedCache
 import kotlinx.coroutines.Dispatchers
@@ -63,6 +65,33 @@ object SearchManager {
         } else if (libraryItem == LibraryItem.Documents) {
             val allDocuments = DocumentsManager.getDocumentsFiles(context)
             results.addAll(filterBatch(allDocuments, parsedQuery))
+        } else if (libraryItem == LibraryItem.Recent) {
+            val allRecent = RecentFilesManager.getRecentFiles(context)
+            results.addAll(filterBatch(allRecent, parsedQuery))
+        } else if (libraryItem == LibraryItem.Archives) {
+            val allArchives = ArchivesManager.getArchivesFiles(context)
+            results.addAll(filterBatch(allArchives, parsedQuery))
+        } else if (libraryItem == LibraryItem.Apks) {
+            val allApks = ApksManager.getApksFiles(context)
+            results.addAll(filterBatch(allApks, parsedQuery))
+        } else if (libraryItem == LibraryItem.InstalledApps) {
+            val allApps = InstalledAppsManager.getInstalledFiles(context)
+            results.addAll(filterBatch(allApps, parsedQuery))
+        } else if (libraryItem == LibraryItem.NetworkStorages && appConfigs != null) {
+            val allConnections = appConfigs.networkConnections.map { conn ->
+                UniversalFile(
+                    name = conn.displayName,
+                    isDirectory = true,
+                    lastModified = 0L,
+                    length = 0L,
+                    provider = StorageProviders.network(conn),
+                    providerId = "network://${conn.id}",
+                )
+            }
+            results.addAll(filterBatch(allConnections, parsedQuery))
+        } else if (libraryItem == LibraryItem.Home) {
+            val root = currentPath ?: Environment.getExternalStorageDirectory()
+            searchDirectory(root.absolutePath, parsedQuery.expression, true, results, parsedQuery.source)
         } else if (libraryItem == LibraryItem.Games && appConfigs != null) {
             val allGames = GamesManager.getGames(context, appConfigs)
             val matchedGames = filterBatch(allGames, parsedQuery)

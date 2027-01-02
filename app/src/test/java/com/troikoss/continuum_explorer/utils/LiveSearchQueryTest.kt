@@ -48,24 +48,28 @@ class LiveSearchQueryTest {
     }
 
     @Test
-    fun liveQueryScopesToFolderOnlyWhenSubfoldersOff() {
+    fun liveQueryScopesSeparatelyFromQueryText() {
+        // Query string itself is never mutated with path:"..." (so OR
+        // precedence and sibling prefixes stay exact in Rust).
         assertEquals(
             "invoice",
             buildLiveSearchQuery("invoice", subfolders = true, folderPath = "/sdcard/DCIM"),
         )
         assertEquals(
-            "invoice path:\"/sdcard/DCIM\"",
-            buildLiveSearchQuery("invoice", subfolders = false, folderPath = "/sdcard/DCIM"),
+            "invoice | receipt",
+            buildLiveSearchQuery("invoice OR receipt", subfolders = false, folderPath = "/sdcard/DCIM"),
         )
         assertEquals(
-            "invoice",
-            buildLiveSearchQuery("invoice", subfolders = false, folderPath = null),
-        )
-        assertEquals(
-            "ext:pdf,doc,docx,xls,xlsx,ppt,pptx,txt path:\"/sdcard/My Docs\"",
+            "ext:pdf,doc,docx,xls,xlsx,ppt,pptx,txt",
             buildLiveSearchQuery("kind:document", subfolders = false, folderPath = "/sdcard/My Docs"),
         )
         assertEquals("", buildLiveSearchQuery("  ", subfolders = false, folderPath = "/sdcard"))
+
+        // Scope resolution returns (null, true) for global/Home, (folder, false) for folder-only.
+        assertEquals(null to true, resolveLiveSearchScope(subfolders = true, folderPath = "/sdcard/DCIM"))
+        assertEquals("/sdcard/DCIM" to false, resolveLiveSearchScope(subfolders = false, folderPath = "/sdcard/DCIM"))
+        assertEquals(null to true, resolveLiveSearchScope(subfolders = false, folderPath = "/sdcard/DCIM", isHome = true))
+        assertEquals(null to true, resolveLiveSearchScope(subfolders = false, folderPath = null))
     }
 
     @Test

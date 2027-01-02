@@ -40,6 +40,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
@@ -90,7 +91,13 @@ import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import com.troikoss.continuum_explorer.managers.SearchManager
+import com.troikoss.continuum_explorer.managers.SettingsManager
+import com.troikoss.continuum_explorer.utils.focusItemInList
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
@@ -299,6 +306,7 @@ private fun openPath(context: Context, appState: FileExplorerState, path: String
         val parent = f.parentFile
         if (parent != null) {
             appState.navigateTo(parent, null)
+            appState.focusItemInList(f, null)
         }
         val uf = appState.selectionManager.allFiles.firstOrNull { it.absolutePath == path }
             ?: if (f.exists()) f.toUniversal() else null
@@ -416,11 +424,16 @@ fun InstantSearchDialog(appState: FileExplorerState, onDismiss: () -> Unit) {
     var query by remember { mutableStateOf("") }
     var hits by remember { mutableStateOf<List<RustOps.OpEvent.Hit>>(emptyList()) }
     var searching by remember { mutableStateOf(false) }
+    var matchPath by remember { mutableStateOf(false) }
+    var usingFallback by remember { mutableStateOf(false) }
     var selectedIndex by remember { mutableStateOf(0) }
+    var lastRowPointerWasTouch by remember { mutableStateOf(false) }
+    var scanRefreshTick by remember { mutableStateOf(0) }
     // Everything-style global index: always the storage root, never the
     // current folder (wave 8 — per-folder sessions caused duplicate
     // concurrent walks and endless indexing).
     val root = remember { appState.storageRoot.absolutePath }
+    val showHidden = SettingsManager.showHiddenFiles.value
     val listState = rememberLazyListState()
     val focusRequester = remember { FocusRequester() }
 
@@ -432,56 +445,136 @@ fun InstantSearchDialog(appState: FileExplorerState, onDismiss: () -> Unit) {
     val indexDiag by IndexManager.diagnostics.collectAsState()
     val indexing = indexState is IndexManager.IndexState.Scanning ||
         indexState is IndexManager.IndexState.Starting
+    val indexFailed = indexState is IndexManager.IndexState.Failed
     LaunchedEffect(root) {
         withContext(Dispatchers.IO) { IndexManager.ensure(context, root) }
     }
-    LaunchedEffect(Unit) { focusRequester.requestFocus() }
+    LaunchedEffect(Unit) {
+        delay(50)
+        runCatching { focusRequester.requestFocus() }
+    }
+
+    // Auto-rerun the active query while the first index scan advances
+    // (throttled) and once more when it transitions to Ready.
+    LaunchedEffect(indexState, query.isNotBlank()) {
+        if (query.isBlank()) return@LaunchedEffect
+        when (indexState) {
+            is IndexManager.IndexState.Ready -> scanRefreshTick++
+            is IndexManager.IndexState.Scanning -> {
+                delay(500)
+                scanRefreshTick++
+            }
+            else -> Unit
+        }
+    }
 
     fun openHit(hit: RustOps.OpEvent.Hit) {
         onDismiss()
         scope.launch { openPath(context, appState, hit.path) }
     }
 
-    // Everything-style live search: every keystroke (50 ms debounce)
-    // starts a Rust index query and results stream in as they are found.
-    // Previous hits stay on screen while the new query runs, superseded
-    // search sessions are closed in `finally`, and late batches belonging
-    // to an older query are dropped by the generation check (`q == query`).
-    LaunchedEffect(query, scanId) {
+    // Everything-style live search: every keystroke (40 ms debounce)
+    // starts a Rust index query and batches UI updates so 500 hits never
+    // trigger O(N^2) list copies. Falls back to SearchManager if the Rust
+    // engine/index is unavailable or failed.
+    LaunchedEffect(query, scanId, matchPath, showHidden, scanRefreshTick, indexFailed) {
         val q = query
         if (q.isBlank()) {
             hits = emptyList()
             selectedIndex = 0
             searching = false
+            usingFallback = false
             return@LaunchedEffect
         }
-        if (scanId == 0L) return@LaunchedEffect
-        delay(50)
+        delay(40)
         searching = true
-        val sid = withContext(Dispatchers.IO) { RustOps.search(scanId, q, "everything", 500) }
-        if (sid == 0L) {
-            searching = false
+        if (scanId == 0L || indexFailed) {
+            usingFallback = true
+            val found = withContext(Dispatchers.IO) {
+                SearchManager.search(
+                    context = context,
+                    query = q,
+                    currentPath = File(root),
+                    currentSafUri = null,
+                    searchSubfolders = true,
+                    archiveCache = null,
+                    currentArchivePath = "",
+                )
+                    .filter { showHidden || !it.name.startsWith(".") }
+                    .take(500)
+                    .map { uf ->
+                        RustOps.OpEvent.Hit(
+                            path = uf.providerId,
+                            name = uf.name,
+                            isDir = uf.isDirectory,
+                            size = uf.length,
+                            mtimeMs = uf.lastModified,
+                            score = 1f,
+                        )
+                    }
+            }
+            if (q == query) {
+                hits = found
+                if (selectedIndex > found.lastIndex) selectedIndex = 0
+                searching = false
+            }
             return@LaunchedEffect
         }
+        usingFallback = false
+        val sid = withContext(Dispatchers.IO) {
+            RustOps.search(
+                scanSession = scanId,
+                query = q,
+                mode = "everything",
+                limit = 500,
+                matchPath = matchPath,
+                showHidden = showHidden,
+                rootPath = root,
+            )
+        }
+        if (sid == 0L) {
+            if (q == query) searching = false
+            return@LaunchedEffect
+        }
+        var finished = false
         try {
             val found = mutableListOf<RustOps.OpEvent.Hit>()
+            var lastPublishMs = 0L
             RustOps.events(sid).collect { ev ->
                 when (ev) {
                     is RustOps.OpEvent.Hit -> {
                         found.add(ev)
                         if (q == query) {
-                            hits = found.toList()
-                            if (selectedIndex > found.lastIndex) selectedIndex = 0
+                            val now = System.currentTimeMillis()
+                            if (found.size % 64 == 0 || now - lastPublishMs >= 40L) {
+                                lastPublishMs = now
+                                hits = found.toList()
+                                if (selectedIndex > found.lastIndex) selectedIndex = 0
+                            }
                         }
                     }
-                    is RustOps.OpEvent.Done, is RustOps.OpEvent.Error -> {
-                        if (q == query) searching = false
+                    is RustOps.OpEvent.Done -> {
+                        finished = true
+                        if (q == query) {
+                            hits = found.toList()
+                            if (selectedIndex > found.lastIndex) selectedIndex = 0
+                            searching = false
+                        }
+                    }
+                    is RustOps.OpEvent.Error -> {
+                        finished = true
+                        if (q == query) {
+                            hits = found.toList()
+                            if (selectedIndex > found.lastIndex) selectedIndex = 0
+                            searching = false
+                        }
                     }
                     else -> Unit
                 }
             }
         } finally {
             RustOps.close(sid)
+            if (!finished && q == query) searching = false
         }
     }
     LaunchedEffect(hits.size) {
@@ -490,9 +583,23 @@ fun InstantSearchDialog(appState: FileExplorerState, onDismiss: () -> Unit) {
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.dex_instant_search)) },
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp)
+            .widthIn(max = 640.dp),
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(stringResource(R.string.dex_instant_search), modifier = Modifier.weight(1f))
+                IconButton(onClick = {
+                    scope.launch(Dispatchers.IO) { IndexManager.rescan(context, root) }
+                }) {
+                    Icon(Icons.Default.Refresh, contentDescription = stringResource(R.string.dex_rescan))
+                }
+            }
+        },
         text = {
-            Column(modifier = Modifier.widthIn(min = 420.dp, max = 640.dp)) {
+            Column(modifier = Modifier.fillMaxWidth()) {
                 Text(root, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 indexDiag.lastOrNull()?.let { line ->
                     Text(
@@ -511,6 +618,13 @@ fun InstantSearchDialog(appState: FileExplorerState, onDismiss: () -> Unit) {
                         selectedIndex = 0
                     },
                     label = { Text(stringResource(R.string.dex_search_hint)) },
+                    trailingIcon = {
+                        if (query.isNotEmpty()) {
+                            IconButton(onClick = { query = "" }) {
+                                Icon(Icons.Default.Close, contentDescription = stringResource(R.string.dex_close))
+                            }
+                        }
+                    },
                     singleLine = true,
                     modifier = Modifier
                         .fillMaxWidth()
@@ -549,20 +663,46 @@ fun InstantSearchDialog(appState: FileExplorerState, onDismiss: () -> Unit) {
                             }
                         },
                 )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = matchPath, onCheckedChange = { matchPath = it })
+                    Text(
+                        stringResource(R.string.search_match_path),
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.clickable { matchPath = !matchPath },
+                    )
+                }
                 Text(
-                    "ext:pdf · size:>10mb · dm:7days · path:folder · type:folder · !draft · a | b",
+                    "ext:pdf · folder: · size:large · dm:thisweek · path:folder · !draft · a | b",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Spacer(Modifier.height(8.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (indexing) {
+                    if (indexFailed) {
+                        Text(
+                            (indexState as? IndexManager.IndexState.Failed)?.message ?: "Index unavailable",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (usingFallback && query.isNotBlank()) {
+                            Text(
+                                " · fallback",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    } else if (indexing) {
                         CircularProgressIndicator(Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
                         val scanned = (indexState as? IndexManager.IndexState.Scanning)?.scannedFiles ?: 0L
                         Text(
-                            if (scanned > 0) "${stringResource(R.string.dex_indexing)} · $scanned"
-                            else stringResource(R.string.dex_indexing)
+                            buildString {
+                                append(stringResource(R.string.dex_indexing))
+                                if (scanned > 0) append(" · $scanned")
+                                if (query.isNotBlank()) append(" · ${if (hits.size >= 500) "500+" else hits.size} hits")
+                            },
+                            style = MaterialTheme.typography.bodySmall,
                         )
                     } else if (query.isNotBlank()) {
                         Text(
@@ -576,7 +716,19 @@ fun InstantSearchDialog(appState: FileExplorerState, onDismiss: () -> Unit) {
                         }
                     }
                 }
-                LazyColumn(state = listState, modifier = Modifier.height(360.dp)) {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier
+                        .height(340.dp)
+                        .pointerInput(Unit) {
+                            awaitPointerEventScope {
+                                while (true) {
+                                    val ev = awaitPointerEvent(PointerEventPass.Initial)
+                                    lastRowPointerWasTouch = ev.changes.any { it.type == PointerType.Touch }
+                                }
+                            }
+                        },
+                ) {
                     itemsIndexed(hits, key = { _, hit -> hit.path }) { index, hit ->
                         val selected = index == selectedIndex
                         Column(
@@ -587,7 +739,13 @@ fun InstantSearchDialog(appState: FileExplorerState, onDismiss: () -> Unit) {
                                     else Color.Transparent
                                 )
                                 .combinedClickable(
-                                    onClick = { selectedIndex = index },
+                                    onClick = {
+                                        if (lastRowPointerWasTouch) {
+                                            openHit(hit)
+                                        } else {
+                                            selectedIndex = index
+                                        }
+                                    },
                                     onDoubleClick = { openHit(hit) },
                                 )
                                 .padding(horizontal = 8.dp, vertical = 6.dp),

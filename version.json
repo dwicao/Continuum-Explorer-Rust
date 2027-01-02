@@ -1,11 +1,11 @@
 {
   "versionName": "10.1",
-  "versionCode": 59,
-  "tag": "v10.1-rust7",
-  "apkUrl": "https://github.com/dwicao/Continuum-Explorer-Rust/releases/download/v10.1-rust7/continuum-explorer-10.1-arm64-v8a-aosp-testkey-signed.apk",
-  "sha256": "e7796043a1102ca1c6ef696f22c2c13e3c5720bd14f8c7e0c967d09a250e949e",
-  "size": 20034322,
-  "releaseNotes": "Wave 7: automatic background indexing + live TopBar search. Wave 8 (versionCode 60 / v10.1-rust8) is the thorough search/indexing bugfix: batched first-scan writes, session-flow race elimination, auto-reopen, persisted index diagnostics, global-root dialog index, throttled TopBar publishing.",
+  "versionCode": 60,
+  "tag": "v10.1-rust8",
+  "apkUrl": "https://github.com/dwicao/Continuum-Explorer-Rust/releases/download/v10.1-rust8/continuum-explorer-10.1-arm64-v8a-aosp-testkey-signed.apk",
+  "sha256": "a2962341f9ad68758534d34b61edd2335ea986956151c4394b0fdb8ed1948404",
+  "size": 20042514,
+  "releaseNotes": "Wave 9 (versionCode 61 / v10.1-rust9): fix TopBar search button and Everything-style instant search (no dropped >64-event batches, persistent index moved to noBackupFilesDir, permission-gated startup, Home/library search coverage, filename-first ranking, OR-safe folder scoping, live auto-rerun during first scan, resilient Android FUSE watcher, zero-clone search snapshot).",
   "publishedAt": "2027-01-02",
   "minVersionCode": 0
 }
